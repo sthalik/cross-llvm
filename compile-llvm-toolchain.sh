@@ -93,7 +93,7 @@ fi
 
 ##### command line ###########################################################
 
-cd -- "$(dirname -- "$0")"
+cd -- "$(dirname -- "$(realpath -- "$0")")"
 basedir=$PWD
 
 stages="stage1 headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 lcov stage3 links verify"
