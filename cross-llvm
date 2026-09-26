@@ -20,7 +20,7 @@
 # Env:   CC and CXX name the bootstrap compiler, clang or gcc; every option
 #        also reads $NAME
 
-if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
+command set -o pipefail 2>/dev/null || :
 set -eu
 
 # A leaked CC/CFLAGS silently changes what autoconf picks up. CC and CXX are
@@ -93,7 +93,12 @@ fi
 
 ##### command line ###########################################################
 
-cd -- "$(dirname -- "$(realpath -- "$0")")"
+# busybox realpath takes no options, so -- would be resolved as a file name.
+case $0 in
+    -*) self_path=./$0 ;;
+    *) self_path=$0 ;;
+esac
+cd -- "$(dirname -- "$(realpath "$self_path")")"
 basedir=$PWD
 
 stages="stage1 headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 lcov stage3 links verify"
@@ -751,7 +756,13 @@ stage_libcxx() {
     # consumer at link time, and the inliner rejects a callee whose denormal
     # mode differs unless the callee is dynamic, accepted under any caller
     # mode (Attributes.cpp:2565-2597).  Consumers build IEEE or preserve-sign.
-    cflags="$lto_flag -D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic"
+    #
+    # -fno-math-errno: the MinGW driver defaults to -fmath-errno, and nothing
+    # here reads errno after a libm call.
+    #
+    # LIBCXXABI_ENABLE_ASSERTIONS defaults ON, which compiles a Release
+    # libc++abi with -D_DEBUG -UNDEBUG.
+    cflags="$lto_flag -D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic -fno-math-errno"
     cxxflags=$cflags
     argv_begin
     set -- $(preset_target_compiler; preset_libcxx_static) \
@@ -765,6 +776,7 @@ stage_libcxx() {
         -DCMAKE_ASM_FLAGS="$lto_flag" \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx" \
+        -DLIBCXXABI_ENABLE_ASSERTIONS=OFF \
         -DLIBCXX_INSTALL_MODULES=ON \
         -DLIBCXX_INSTALL_MODULES_DIR="$PREFIX/share/libc++/v1"
     argv_end
