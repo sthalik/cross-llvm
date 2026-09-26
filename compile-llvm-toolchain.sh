@@ -218,7 +218,7 @@ unset opt_n opt_v
 ##### configuration ##########################################################
 
 : "${TARGET:=x86_64-w64-mingw32}"
-: "${LLVM_VERSION:=23.1.0-rc3}"
+: "${LLVM_VERSION:=23.1.1}"
 : "${LLVM_COMMIT:=llvmorg-$LLVM_VERSION}"
 : "${PREFIX:=d:/dev/llvm-VERSION}"
 : "${LLVM_TARGETS:=X86}"
@@ -237,7 +237,8 @@ unset opt_n opt_v
 : "${LINK_JOBS:=$((JOBS / 4))}"
 case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 
-: "${LLVM_SRC:=$basedir/llvm-project-VERSION}"
+#: "${LLVM_SRC:=$basedir/llvm-project-VERSION}"
+: "${LLVM_SRC:=$basedir/llvm-project}"
 : "${MINGW_SRC:=$basedir/mingw-w64}"
 : "${LIBXML2_SRC:=$basedir/libxml2}"
 : "${LCOV_SRC:=$basedir/lcov}"
@@ -258,9 +259,11 @@ if test -n "${HELP:-}"; then
 fi
 
 # LLVM_ENABLE_LTO's vocabulary, mapped to the flag it would pick
-# (HandleLLVMOptions.cmake:1430-1465).  The runtimes build has no
-# LLVM_ENABLE_LTO, so libc++ gets the flag by hand.  Checked here and not where
-# it is used: stage3 runs last, so a typo would surface hours into the build.
+# (HandleLLVMOptions.cmake:1430-1465).  The runtimes build does honour
+# LLVM_ENABLE_LTO -- runtimes/CMakeLists.txt includes HandleLLVMOptions in the
+# same scope as its add_subdirectory -- but HandleLLVMOptions writes embedded
+# quotes into CMAKE_C_FLAGS, so libc++ gets the flag by hand.  Checked here and
+# not where it is used: stage3 runs last, so a typo would surface hours in.
 case $(printf '%s' "$LTO" | tr 'A-Z' 'a-z') in
     off) lto_flag= ;;
     thin) lto_flag=-flto=thin ;;
@@ -743,7 +746,12 @@ stage_libcxx() {
     # No linker flags here.  Both ENABLE_SHARED are off, so the stage archives
     # objects and never links; --lto-O3, --gc-sections and --icf=all are for
     # whoever links libc++.a, and that is where they take effect.
-    cflags="$lto_flag -D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants"
+    #
+    # -fdenormal-fp-math=dynamic: libc++ is LTO bitcode inlined into the
+    # consumer at link time, and the inliner rejects a callee whose denormal
+    # mode differs unless the callee is dynamic, accepted under any caller
+    # mode (Attributes.cpp:2565-2597).  Consumers build IEEE or preserve-sign.
+    cflags="$lto_flag -D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic"
     cxxflags=$cflags
     argv_begin
     set -- $(preset_target_compiler; preset_libcxx_static) \
@@ -1090,7 +1098,7 @@ member_is_bitcode() {
 }
 
 stage_verify() {
-    local t=$builddir/verify rd u clean tmp
+    local t=$builddir/verify rd u clean tmp built_lto a
     # env -i so that neither msys2 nor an older prefix can satisfy an import
     # that the new toolchain should have satisfied itself. The native branch
     # needs DOS paths and ';', since a busybox driver cannot exec /d/... at all.
@@ -1119,11 +1127,27 @@ stage_verify() {
     if member_is_bitcode "$sysroot/lib/libunwind.a" Unwind-seh; then
         die "libunwind.a is bitcode; a catch under LTO will terminate"
     fi
-    if test -n "$lto_flag"; then
-        member_is_bitcode "$sysroot/lib/libc++.a" exception ||
-            die "libc++.a is native COFF though --lto is $LTO"
-    elif member_is_bitcode "$sysroot/lib/libc++.a" exception; then
-        die "libc++.a is bitcode though --lto is OFF"
+    # What libc++ was actually built with, not what --lto says on this run:
+    # verify is its own stage and defaulting to OFF condemns a healthy sysroot.
+    built_lto=$lto_flag
+    if test -f "$builddir/.args-libcxx"; then
+        case $(sed -n 's/^-DCMAKE_CXX_FLAGS=//p' "$builddir/.args-libcxx") in
+            *-flto*) built_lto=-flto ;;
+            *) built_lto= ;;
+        esac
+    fi
+    for a in libc++.a libc++abi.a; do
+        if test -n "$built_lto"; then
+            member_is_bitcode "$sysroot/lib/$a" exception ||
+                die "$a is native COFF though libcxx was built with LTO"
+        elif member_is_bitcode "$sysroot/lib/$a" exception; then
+            die "$a is bitcode though libcxx was built without LTO"
+        fi
+    done
+    # compiler-rt forces -fno-lto on itself (AddCompilerRT.cmake), so bitcode
+    # here means the flag leaked in and every non-LTO link would break.
+    if member_is_bitcode "$rd/lib/windows/libclang_rt.builtins-x86_64.a" .; then
+        die "libclang_rt.builtins-x86_64.a is bitcode; non-LTO links will fail"
     fi
 
     log "verify: compile and run"
