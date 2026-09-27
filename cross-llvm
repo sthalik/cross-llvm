@@ -16,7 +16,7 @@
 # executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
 #
-# Usage: ./build-toolchain.sh [option...] [stage...]   (--help lists the options)
+# Usage: ./cross-llvm [option...] [stage...]   (--help lists the options)
 # Env:   CC and CXX name the bootstrap compiler, clang or gcc; every option
 #        also reads $NAME
 
@@ -62,6 +62,18 @@ need() {
     for i in "$@"; do
         command -v -- "$i" >/dev/null 2>&1 || die "missing required program: $i"
     done
+}
+
+# CMake runs the path it resolved at the first configure, so a name alone
+# never changes .args-stage1 when a different compiler comes first on PATH.
+compiler_path() {
+    local p
+    p=$(command -v -- "$1")
+    case $p in
+        *"$EXE") ;;
+        *) p=$p$EXE ;;
+    esac
+    winpath "$p"
 }
 
 # cmake needs SeCreateSymbolicLinkPrivilege for LLVM_USE_SYMLINKS and gives up
@@ -512,6 +524,7 @@ checkout() {
 # it, so each stage re-applies its own on every run.  A diff already in place
 # is left alone and its files keep the mtimes ninja and make last saw.  The
 # copy in $builddir/patches is what gets reversed once the heredoc changes.
+# A renamed or deleted heredoc leaves its old diff applied to $dir.
 apply_patch() {
     local dir=$1 name=$2 p=$builddir/patches/$2.patch
     mkdir -p -- "$builddir/patches"
@@ -527,7 +540,8 @@ apply_patch() {
             die "$name: cannot reverse $p"
     fi
     (cd -- "$dir" && run git apply "$p.new") ||
-        die "$name no longer applies to $dir; update the diff in $self"
+        die "$name no longer applies to $dir; update the diff in $self," \
+            "or reverse a renamed diff's old copy in $builddir/patches"
     mv -f -- "$p.new" "$p"
 }
 
@@ -612,6 +626,8 @@ autoconf_stage() {
 stage_stage1() {
     log "stage1: native clang+lld, statically linked, no LTO"
     need "$bootstrap_cc" "$bootstrap_cxx"
+    bootstrap_cc=$(compiler_path "$bootstrap_cc")
+    bootstrap_cxx=$(compiler_path "$bootstrap_cxx")
     # __clang__ is the exact predicate for the flags below. A --version grep
     # misses clang-derived compilers whose banner names their own vendor.
     if printf '#ifndef __clang__\n#error no\n#endif\n' |
