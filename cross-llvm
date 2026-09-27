@@ -101,7 +101,7 @@ esac
 cd -- "$(dirname -- "$(realpath "$self_path")")"
 basedir=$PWD
 
-stages="stage1 headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 lcov stage3 links verify"
+stages="stage1 headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 lcov stage3 links config verify"
 
 # One list drives the getopt spec, the parse and --help: TARGET is --target,
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
@@ -223,7 +223,7 @@ unset opt_n opt_v
 ##### configuration ##########################################################
 
 : "${TARGET:=x86_64-w64-mingw32}"
-: "${LLVM_VERSION:=23.1.1}"
+: "${LLVM_VERSION:=23.1.2}"
 : "${LLVM_COMMIT:=llvmorg-$LLVM_VERSION}"
 : "${PREFIX:=d:/dev/llvm-VERSION}"
 : "${LLVM_TARGETS:=X86}"
@@ -233,7 +233,7 @@ unset opt_n opt_v
 : "${LCOV_COMMIT:=v2.5}"
 : "${DEFAULT_MSVCRT:=ucrt}"
 : "${DEFAULT_WIN32_WINNT:=0x0A00}"
-: "${LTO:=OFF}"
+: "${LTO:=ON}"
 : "${WITH_LIBXML2:=1}"
 : "${JOBS:=$(nproc 2>/dev/null || echo 4)}"
 # One lld can outweigh a whole compile: each of stage3's 149 tools statically
@@ -508,6 +508,29 @@ checkout() {
      run git checkout -f --detach FETCH_HEAD)
 }
 
+# Apply the diff on stdin to the git tree $1.  The --sync checkout discards
+# it, so each stage re-applies its own on every run.  A diff already in place
+# is left alone and its files keep the mtimes ninja and make last saw.  The
+# copy in $builddir/patches is what gets reversed once the heredoc changes.
+apply_patch() {
+    local dir=$1 name=$2 p=$builddir/patches/$2.patch
+    mkdir -p -- "$builddir/patches"
+    cat > "$p.new"
+    if (cd -- "$dir" && git apply --reverse --check "$p.new") 2>/dev/null; then
+        mv -f -- "$p.new" "$p"
+        return 0
+    fi
+    if test -f "$p" &&
+            (cd -- "$dir" && git apply --reverse --check "$p") 2>/dev/null; then
+        log "$name: reversing the previous version"
+        (cd -- "$dir" && run git apply --reverse "$p") ||
+            die "$name: cannot reverse $p"
+    fi
+    (cd -- "$dir" && run git apply "$p.new") ||
+        die "$name no longer applies to $dir; update the diff in $self"
+    mv -f -- "$p.new" "$p"
+}
+
 # configure, build, install.  No done-stamp: ninja is the incremental check,
 # and a stamp is what let build.sh skip a stage whose flags had changed.  What
 # is recorded instead is the argument vector, because dropping a -D leaves its
@@ -542,7 +565,8 @@ cmake_stage() {
 # checkout without changing an argument and make then reuses objects built from
 # the old sources.  That is how a crt2u.o outlived the removal of the symbols
 # it imports while the crt2.o beside it was rebuilt, and only -municode links
-# ever pull that object.
+# ever pull that object.  The stamp also holds the local diff under the source
+# directory: apply_patch changes files without moving HEAD.
 #
 # MSYS sh and make fork heavily; a Cygwin fork failure
 # shows up as exit 0xb00 (SIGSEGV << 8).  Recoverable:
@@ -556,14 +580,15 @@ autoconf_stage() {
     mkdir -p -- "$builddir"
     rev=$(git -C "$src" rev-parse HEAD 2>/dev/null) || rev=no-git
     printf '%s\n' "$rev" "$@" > "$saved.new"
+    git -C "$src" diff --no-ext-diff HEAD -- . >> "$saved.new" 2>/dev/null || :
     if test -d "$b" && ! cmp -s "$saved.new" "$saved"; then
         if test -n "${KEEP:-}"; then
             # Dropping the stamp alone re-runs configure and make over the
             # objects already there, which is all KEEP promises.
-            log "$name: configure arguments or source commit changed, reconfiguring in place (KEEP is set)"
+            log "$name: configure arguments or sources changed, reconfiguring in place (KEEP is set)"
             rm -f -- "$b/.done"
         else
-            log "$name: configure arguments or source commit changed, removing $b"
+            log "$name: configure arguments or sources changed, removing $b"
             rm -rf -- "$b"
         fi
     fi
@@ -675,6 +700,33 @@ stage_crt() {
     for i in libssp libssp_nonshared; do
         test -f "$sysroot/lib/$i.a" || run llvm-ar rcs "$sysroot/lib/$i.a"
     done
+
+    # The driver links crtfastmath.o under -mdaz-ftz, and without -shared under
+    # -ffast-math, -funsafe-math-optimizations, -ffp-model=fast|aggressive or
+    # -Ofast, but only if the file exists (ToolChain.cpp,
+    # isFastMathRuntimeAvailable).  mingw-w64 ships none.
+    # A constructor: an MXCSR change made from a TLS callback is gone by the
+    # time the thread runs.  Windows starts each new thread at INITIAL_MXCSR.
+    # std::thread and pthread_create copy the creator's value over it (see
+    # stage_libcxx), a bare CreateThread or _beginthreadex does not.
+    mkdir -p -- "$builddir/crtfastmath"
+    cat > "$builddir/crtfastmath/crtfastmath.c" <<'C'
+#include <windows.h>
+#include <pmmintrin.h>
+
+extern IMAGE_DOS_HEADER __ImageBase;
+
+__attribute__((constructor))
+static void set_daz_ftz(void)
+{
+    /* Linked into a DLL: the mode belongs to the host process. */
+    if ((HMODULE)&__ImageBase != GetModuleHandleW(NULL))
+        return;
+    _mm_setcsr(_mm_getcsr() | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON);
+}
+C
+    run clang --target="$TARGET" -O2 \
+        -c "$builddir/crtfastmath/crtfastmath.c" -o "$sysroot/lib/crtfastmath.o"
 }
 
 stage_builtins() {
@@ -759,11 +811,58 @@ stage_libcxx() {
     #
     # -fno-math-errno: the MinGW driver defaults to -fmath-errno, and nothing
     # here reads errno after a libm call.
-    #
-    # LIBCXXABI_ENABLE_ASSERTIONS defaults ON, which compiles a Release
-    # libc++abi with -D_DEBUG -UNDEBUG.
     cflags="$lto_flag -D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic -fno-math-errno"
     cxxflags=$cflags
+
+    # A POSIX thread starts with its creator's floating-point environment, a
+    # Windows thread at the default MXCSR and x87 control word (0x027f).
+    # Without the copy, FTZ and DAZ from crtfastmath.o would reach the main
+    # thread only, code compiled with -fdenormal-fp-math=preserve-sign would
+    # be wrong everywhere else, and long double would run at 53-bit precision.
+    apply_patch "$LLVM_SRC" libcxx-thread-fp-control <<'PATCH'
+diff --git a/libcxx/src/support/win32/thread_win32.cpp b/libcxx/src/support/win32/thread_win32.cpp
+--- a/libcxx/src/support/win32/thread_win32.cpp
++++ b/libcxx/src/support/win32/thread_win32.cpp
+@@ -144,12 +144,25 @@ bool __libcpp_thread_id_less(__libcpp_thread_id __lhs, __libcpp_thread_id __rhs)
+ struct __libcpp_beginthreadex_thunk_data {
+   void* (*__func)(void*);
+   void* __arg;
++#if defined(__i386__) || defined(__x86_64__)
++  // Windows starts a thread at the default x87 control word and MXCSR. POSIX threads inherit the creator's.
++  unsigned short __x87_cw;
++#  ifdef __SSE__
++  unsigned __mxcsr;
++#  endif
++#endif
+ };
+
+ static inline _LIBCPP_HIDE_FROM_ABI unsigned WINAPI __libcpp_beginthreadex_thunk(void* __raw_data) {
+   auto* __data = static_cast<__libcpp_beginthreadex_thunk_data*>(__raw_data);
+   auto* __func = __data->__func;
+   void* __arg  = __data->__arg;
++#if defined(__i386__) || defined(__x86_64__)
++  __asm__ volatile("fldcw %0" : : "m"(__data->__x87_cw));
++#  ifdef __SSE__
++  __builtin_ia32_ldmxcsr(__data->__mxcsr);
++#  endif
++#endif
+   delete __data;
+   return static_cast<unsigned>(reinterpret_cast<uintptr_t>(__func(__arg)));
+ }
+@@ -160,6 +173,12 @@ int __libcpp_thread_create(__libcpp_thread_t* __t, void* (*__func)(void*), void*
+   auto* __data   = new __libcpp_beginthreadex_thunk_data;
+   __data->__func = __func;
+   __data->__arg  = __arg;
++#if defined(__i386__) || defined(__x86_64__)
++  __asm__ volatile("fnstcw %0" : "=m"(__data->__x87_cw));
++#  ifdef __SSE__
++  __data->__mxcsr = __builtin_ia32_stmxcsr();
++#  endif
++#endif
+
+   *__t = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, __libcpp_beginthreadex_thunk, __data, 0, nullptr));
+
+PATCH
     argv_begin
     set -- $(preset_target_compiler; preset_libcxx_static) \
         -DCMAKE_BUILD_TYPE=Release \
@@ -776,7 +875,6 @@ stage_libcxx() {
         -DCMAKE_ASM_FLAGS="$lto_flag" \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx" \
-        -DLIBCXXABI_ENABLE_ASSERTIONS=OFF \
         -DLIBCXX_INSTALL_MODULES=ON \
         -DLIBCXX_INSTALL_MODULES_DIR="$PREFIX/share/libc++/v1"
     argv_end
@@ -787,6 +885,41 @@ stage_winpthreads() {
     log "stage2: winpthreads"
     test -x "$stage1/bin/clang$EXE" ||
         die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
+    # The MXCSR copy from stage_libcxx, for pthread_create.  mxcsr goes last:
+    # with dependency tracking off, a KEEP rebuild recompiles only thread.c,
+    # and the objects it keeps still use the old member offsets.
+    apply_patch "$MINGW_SRC" winpthreads-thread-mxcsr <<'PATCH'
+diff --git a/mingw-w64-libraries/winpthreads/src/thread.c b/mingw-w64-libraries/winpthreads/src/thread.c
+--- a/mingw-w64-libraries/winpthreads/src/thread.c
++++ b/mingw-w64-libraries/winpthreads/src/thread.c
+@@ -1538,4 +1538,7 @@ pthread_create_wrapper (void *args)
+
+   _fpreset();
++#ifdef __SSE__
++  __builtin_ia32_ldmxcsr (tv->mxcsr);
++#endif
+
+   pthread_mutex_lock (&mtx_pthr_locked);
+@@ -1654,4 +1657,9 @@ pthread_create (pthread_t *th, const pthread_attr_t *attr, void *(* func)(void *
+     }
+
++#ifdef __SSE__
++  /* Windows starts a thread at the default MXCSR; POSIX threads inherit the creator's.  */
++  tv->mxcsr = __builtin_ia32_stmxcsr ();
++#endif
++
+   /* Make sure tv->h has value of INVALID_HANDLE_VALUE */
+   _ReadWriteBarrier();
+diff --git a/mingw-w64-libraries/winpthreads/src/thread.h b/mingw-w64-libraries/winpthreads/src/thread.h
+--- a/mingw-w64-libraries/winpthreads/src/thread.h
++++ b/mingw-w64-libraries/winpthreads/src/thread.h
+@@ -61,4 +61,5 @@ struct _pthread_v
+     struct _pthread_v *next;
+     pthread_t x; /* Internal posix handle.  */
++    unsigned int mxcsr;
+ };
+
+PATCH
     autoconf_stage winpthreads "$MINGW_SRC/mingw-w64-libraries/winpthreads" \
         "$sysroot/lib/libwinpthread.a" \
         --host="$TARGET" \
@@ -1140,7 +1273,8 @@ stage_verify() {
         die "libunwind.a is bitcode; a catch under LTO will terminate"
     fi
     # What libc++ was actually built with, not what --lto says on this run:
-    # verify is its own stage and defaulting to OFF condemns a healthy sysroot.
+    # verify is its own stage, and the --lto default would condemn a healthy
+    # sysroot built the other way.
     built_lto=$lto_flag
     if test -f "$builddir/.args-libcxx"; then
         case $(sed -n 's/^-DCMAKE_CXX_FLAGS=//p' "$builddir/.args-libcxx") in
@@ -1220,6 +1354,56 @@ int wmain(int, wchar_t**)
     return 1;
 }
 CXX
+    # FTZ and DAZ from crtfastmath.o, linked through math-defaults.cfg, and
+    # copied into new threads by the patches in stage_libcxx and
+    # stage_winpthreads.
+    cat > "$t/f.c" <<'C'
+#include <pthread.h>
+#include <stdio.h>
+#include <xmmintrin.h>
+
+static void *get_csr(void *out)
+{
+    *(unsigned *)out = _mm_getcsr();
+    return NULL;
+}
+
+int main(void)
+{
+    pthread_t th;
+    unsigned t = 0;
+    if (pthread_create(&th, NULL, get_csr, &t) || pthread_join(th, NULL))
+        return 1;
+    printf("%04x %04x\n", _mm_getcsr() & 0x8040, t & 0x8040);
+    return 0;
+}
+C
+    cat > "$t/tf.cpp" <<'CXX'
+#include <cstdio>
+#include <thread>
+#include <xmmintrin.h>
+
+int main()
+{
+    unsigned t = 0;
+    std::thread([&t] { t = _mm_getcsr(); }).join();
+    std::printf("%04x %04x\n", _mm_getcsr() & 0x8040, t & 0x8040);
+}
+CXX
+    # 0x007f (24-bit precision) differs from both the Windows default 0x027f
+    # and the 0x037f that CRT startup sets.
+    cat > "$t/cw.cpp" <<'CXX'
+#include <cstdio>
+#include <thread>
+
+int main()
+{
+    unsigned short cw = 0x007f, t = 0;
+    __asm__ volatile("fldcw %0" : : "m"(cw));
+    std::thread([&t] { __asm__ volatile("fnstcw %0" : "=m"(t)); }).join();
+    std::printf("%04x\n", t);
+}
+CXX
     (cd -- "$t"
      run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
          "$u/bin/clang++$EXE" -std=c++20 -O2 t.cpp -o t.exe
@@ -1241,6 +1425,31 @@ CXX
          "$u/bin/clang++$EXE" -std=c++20 -O2 -municode tw.cpp -o tw.exe
      test "$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./tw.exe)" = "ok negative" ||
          die "the -municode test program did not produce the expected output"
+
+     # -mno-daz-ftz shows the thread copies its creator rather than forcing
+     # the bits on.
+     for daz in '' -mno-daz-ftz; do
+         run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+             "$u/bin/clang$EXE" -O2 -pthread $daz f.c -o f.exe
+         run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+             "$u/bin/clang++$EXE" -std=c++20 -O2 $daz tf.cpp -o tf.exe
+         for x in f:winpthreads tf:libcxx; do
+             out=$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "./${x%%:*}.exe") ||
+                 die "${x%%:*}.exe died"
+             case "$daz,$out" in
+                 ',8040 8040'|'-mno-daz-ftz,0000 0000') ;;
+                 ,0000*) die "main runs without FTZ and DAZ; run the config stage" ;;
+                 *) die "${x%%:*}.exe${daz:+ $daz}: MXCSR & 0x8040 is $out in main and thread; run ${x#*:}" ;;
+             esac
+         done
+     done
+
+     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+         "$u/bin/clang++$EXE" -std=c++20 -O2 cw.cpp -o cw.exe
+     out=$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./cw.exe) ||
+         die "cw.exe died"
+     test "$out" = 007f ||
+         die "a std::thread starts at x87 control word $out, expected 007f; run libcxx"
 
      run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
          "$u/bin/clang++$EXE" -std=c++20 -g -fsanitize=address,undefined t.cpp -o t-asan.exe
@@ -1303,6 +1512,38 @@ stage_links() {
     # prefix in front.
     bin_link "$TARGET-llvm-ar$EXE" "llvm-ar$EXE"
     bin_link "$TARGET-llvm-ranlib$EXE" "llvm-ranlib$EXE"
+}
+
+# No CMake option sets the default denormal mode, and the MinGW driver's is
+# IEEE.  clang loads <triple>.cfg from its own directory and puts its options
+# ahead of the command line's, so -fdenormal-fp-math=ieee or -mno-daz-ftz
+# given there still override it.  --no-default-config skips the file, and so
+# does a <triple>-<driver>.cfg for that driver.  The name is the normalized
+# triple, whichever spelling --target used.
+stage_config() {
+    log "stage3: clang config files"
+    local d=$PREFIX/bin cfg
+    test -x "$d/clang$EXE" || die "no clang in $d; run stage3 first"
+    test -f "$sysroot/lib/crtfastmath.o" ||
+        die "no crtfastmath.o, so -mdaz-ftz would do nothing; run crt first"
+    # An LTO link does not inline an IEEE function into a preserve-sign caller.
+    test -f "$builddir/.args-libcxx" ||
+        die "no record of the libcxx build flags; run libcxx first"
+    case $(sed -n 's/^-DCMAKE_CXX_FLAGS=//p' "$builddir/.args-libcxx") in
+        *-fdenormal-fp-math=dynamic*) ;;
+        *) die "libc++ was built without -fdenormal-fp-math=dynamic; run libcxx first" ;;
+    esac
+
+    printf '%s\n' -fdenormal-fp-math=preserve-sign -mdaz-ftz > "$d/math-defaults.cfg"
+    cfg=$d/$("$d/clang$EXE" --target="$TARGET" -print-target-triple).cfg
+    # Prepended, so that options already in the file override it.
+    if ! grep -qxF @math-defaults.cfg "$cfg" 2>/dev/null; then
+        printf '%s\n' @math-defaults.cfg > "$cfg.new"
+        if test -f "$cfg"; then
+            cat -- "$cfg" >> "$cfg.new"
+        fi
+        mv -f -- "$cfg.new" "$cfg"
+    fi
 }
 ##### dispatch ###############################################################
 
