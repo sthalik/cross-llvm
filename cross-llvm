@@ -549,24 +549,27 @@ apply_patch() {
 # and a stamp is what let build.sh skip a stage whose flags had changed.  What
 # is recorded instead is the argument vector, because dropping a -D leaves its
 # old value sitting in the cache; a changed vector wipes the build directory
-# unless KEEP is set.
+# unless KEEP is set.  KEEP still starts a fresh cache: given a different
+# compiler, CMake deletes the old one and configures with the compiler alone,
+# dropping every other -D, the install prefix included.
 cmake_stage() {
     local name=$1 src=$2
     shift 2
-    local b=$builddir/$name saved=$builddir/.args-$name
+    local b=$builddir/$name saved=$builddir/.args-$name fresh=
 
     mkdir -p -- "$builddir"
     printf '%s\n' "$@" > "$saved.new"
     if test -f "$b/CMakeCache.txt" && ! cmp -s "$saved.new" "$saved"; then
         if test -n "${KEEP:-}"; then
             log "$name: cmake arguments changed, reconfiguring in place (KEEP is set)"
+            fresh=--fresh
         else
             log "$name: cmake arguments changed, removing $b"
             rm -rf -- "$b"
         fi
     fi
 
-    run cmake -GNinja -S "$src" -B "$b" "$@"
+    run cmake $fresh -GNinja -S "$src" -B "$b" "$@"
     mv -f -- "$saved.new" "$saved"
     run cmake --build "$b" -j "$JOBS"
     run cmake --install "$b"
