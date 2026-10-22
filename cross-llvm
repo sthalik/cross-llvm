@@ -2981,9 +2981,11 @@ stage_verify() {
         check_archive_lto "$sysroot/lib/libwinpthread.a" la-thread winpthreads CFLAGS=
     fi
     # compiler-rt forces -fno-lto on itself (AddCompilerRT.cmake), so bitcode
-    # here means the flag leaked in and every non-LTO link would break.
+    # here means the flag leaked in.  Links still work, but once any input is
+    # bitcode (libc++ is, in every C++ program) lld loads every bitcode libcall
+    # member, about 40 KB per x86_64 program.
     if member_is_bitcode "$builtins" .; then
-        die "$builtins is bitcode; non-LTO links will fail"
+        die "$builtins is bitcode; every link would carry all of its libcalls"
     fi
 
     if test "$prefix_runs" != yes; then
