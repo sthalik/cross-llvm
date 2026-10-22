@@ -1,7 +1,8 @@
 #!/bin/sh
 #
 # Build a self-contained LLVM/clang toolchain for mingw-w64, with a sysroot for
-# each --target, that runs on --host (default: this machine).
+# each --target, that runs on --host: Windows on a table arch, or this Linux
+# machine (default: this machine).
 #
 #   stage1  native clang+lld built by CC and CXX, on Windows linked -static so
 #           it has no libc++.dll / libLLVM.dll dependency.  No LTO: this is the
@@ -12,7 +13,8 @@
 #           libc++, winpthreads, sanitizers.  Built by stage1 into $PREFIX/<triple>,
 #           one per --target.
 #   stage3  the shipped toolchain, for --host.  Built by stage1 against the host's
-#           sysroot.
+#           sysroot, or for a Linux host against this machine's glibc and
+#           libstdc++, the latter linked statically.
 #
 # --lto covers libc++abi and libc++, nothing else.  libunwind is always native,
 # for the reason stage_libunwind gives.  compiler-rt forces -fno-lto on itself
@@ -33,7 +35,9 @@
 # run once, for --host.  Every other stage runs once per --target, in list
 # order.  Stages run in --help's order, whatever order they are named in.
 # The first --target is clang's default and owns the unprefixed names: cc,
-# ld, as, widl, bin/libomp.dll.  --help-targets lists the arches.
+# ld, as, widl, bin/libomp.dll.  A Linux host gets bin/libomp.dll alone:
+# the others would shadow this machine's own tools on PATH.  --help-targets
+# lists the arches.
 #
 # Usage: ./cross-llvm [option...] [stage...]   (--help lists the options)
 # Env:   CC and CXX name the bootstrap compiler, clang or gcc; every option
@@ -190,6 +194,13 @@ pe_machine() {
     printf '0x%x\n' $(($1 + $2 * 256))
 }
 
+# True when $1 is an ELF file.  Under MSYS a name without .exe can open the
+# .exe beside it, whose MZ fails the test.
+is_elf() {
+    test -f "$1" &&
+        test "$(od -An -tx1 -N4 -- "$1" 2>/dev/null | tr -d ' \n')" = 7f454c46
+}
+
 # Sets TARGET and what follows from it.  Nothing reads them before this runs.
 use_target() {
     TARGET=$1
@@ -201,6 +212,24 @@ use_target() {
     # For autoconf's RC: without --target, llvm-windres compiles for the
     # triple it was built with (llvm-rc.cpp:422-436).
     rc="llvm-windres --target=$TARGET"
+    # A host stage's autoconf --host, and its libraries' PIC flags, which a
+    # mingw host needs none of.
+    host_flag=--host=$TARGET pic=
+}
+
+# use_target for the host stages.  A Linux host has no table row and no
+# sysroot: stage1 builds for it against this machine's libraries, natively
+# for autoconf.  Its static libraries end up in liblldb.so and CPython's
+# extension modules, hence PIC.
+use_host() {
+    if test "$host_os" = mingw; then
+        use_target "$host_triple"
+        return 0
+    fi
+    TARGET=$host_triple
+    t_backend= t_machine=$host_machine t_machine_value= t_asan= t_crt=
+    sysroot= rc= host_flag= pic=1
+    builddir=$pdir/$TARGET
 }
 
 # CMake and mingw-w64's configure both want DOS-style paths; MSYS-style ones
@@ -297,6 +326,8 @@ usage() {
     done
     printf '\n--target takes a comma-separated list of arches or their aliases,\n'
     printf 'or all.  --help-targets lists them.\n'
+    printf '\n--host takes one of those arches, for a Windows host, or linux on a\n'
+    printf 'Linux machine.  Default: this machine.\n'
     printf '\nCC and CXX name the compiler for what runs during the build: stage1,\n'
     printf 'swig, the build Python, and native tools for another --host.  Default\n'
     printf 'cc and c++.\n'
@@ -546,7 +577,11 @@ help_targets() {
     : > "$d.c"
     # Only a clang that runs natively is asked; an emulated one is not worth
     # the probe here.
-    if test -f "$PREFIX/bin/clang$BUILD_EXE" && test -n "$build_arch"; then
+    if test "$build_os" = linux; then
+        if is_elf "$PREFIX/bin/clang"; then
+            pc=$PREFIX/bin/clang
+        fi
+    elif test -f "$PREFIX/bin/clang$BUILD_EXE" && test -n "$build_arch"; then
         target_row "$build_arch"
         if test "$(pe_machine "$PREFIX/bin/clang$BUILD_EXE")" = "$row_machine_value"; then
             pc=$PREFIX/bin/clang$BUILD_EXE
@@ -565,9 +600,12 @@ EOF
     rm -f -- "$d.c" "$d.s"
     printf '\nstage1, prefix: whether that clang generates code for the arch; - when\n'
     printf 'it is absent or, for the prefix, not native here.\n'
-    printf -- '--target defaults to x86_64, --host to this machine%s.\n' \
-        "${build_arch:+ ($build_arch)}"
-    printf -- '--target=all names every arch above.\n'
+    s=$build_arch
+    if test "$build_os" = linux; then
+        s=linux
+    fi
+    printf -- '--target defaults to x86_64, --host to this machine%s.\n' "${s:+ ($s)}"
+    printf -- '--target=all names every arch above.  --host also takes linux on Linux.\n'
 }
 
 # --help-targets comes before the parse, so a bad --target cannot stop it.
@@ -577,19 +615,45 @@ if test -n "${HELP_TARGETS:-}"; then
 fi
 
 # The host runs $PREFIX/bin: stage3, tools and the wrappers are built for it.
-# Omitted, it is this machine, as autoconf's --host is.
-if test -n "${HOST:-}"; then
-    target_row "$HOST" || die "--host: unknown arch $HOST; known:$(table_names)"
-else
-    test -n "$build_triple" ||
-        die "no stage1 and no $bootstrap_cc on PATH to tell this machine's triple; pass --host or CC"
-    test -n "$build_arch" ||
-        die "this machine is $build_triple, which has no table row; pass --host"
-    target_row "$build_arch"
+# Omitted, it is this machine, as autoconf's --host is.  host_os is mingw
+# for a table arch and linux for this Linux machine, whose triple drops the
+# vendor: the bootstrap's x86_64-pc-linux-gnu and stage1's
+# x86_64-unknown-linux-gnu then share one build directory.  host_machine is
+# the PE IMAGE_FILE_MACHINE_ or the ELF EM_ name.
+if test -z "${HOST:-}" && test "$build_os" = linux; then
+    HOST=linux
 fi
-host_arch=$row_arch host_triple=$row_arch-w64-mingw32 host_backend=$row_backend
-host_machine=$row_machine host_machine_value=$row_machine_value
-host_processor=$row_processor HOST_EXE=.exe
+if test "${HOST:-}" = linux; then
+    test "$build_os" = linux || die "--host=linux: a Linux host is built on Linux"
+    test -n "$build_triple" ||
+        die "no stage1 and no $bootstrap_cc on PATH to tell this machine's triple; pass CC"
+    host_arch=${build_triple%%-*}
+    case $host_arch in
+        x86_64) host_machine=X86_64 ;;
+        aarch64) host_machine=AARCH64 ;;
+        *) die "--host=linux: no ELF machine name for $host_arch" ;;
+    esac
+    host_os=linux host_triple=$host_arch-linux-gnu host_machine_value= HOST_EXE=
+else
+    if test -n "${HOST:-}"; then
+        target_row "$HOST" || die "--host: unknown arch $HOST; known:$(table_names) linux"
+    else
+        test -n "$build_triple" ||
+            die "no stage1 and no $bootstrap_cc on PATH to tell this machine's triple; pass --host or CC"
+        test -n "$build_arch" ||
+            die "this machine is $build_triple, which has no table row; pass --host"
+        target_row "$build_arch"
+    fi
+    host_os=mingw host_arch=$row_arch host_triple=$row_arch-w64-mingw32 host_backend=$row_backend
+    host_machine=$row_machine host_machine_value=$row_machine_value
+    host_processor=$row_processor HOST_EXE=.exe
+fi
+# A mingw host other than this machine: its programs are cross-compiled,
+# and the prefix's clang runs here only if machine_runs says so.
+cross_host=
+if test "$host_os" = mingw && test "$host_arch" != "$build_arch"; then
+    cross_host=1
+fi
 
 # all is every table arch, in table order, which keeps x86_64 the default.
 if test "$TARGET" = all; then
@@ -625,7 +689,11 @@ pyroot=$PREFIX/python
 
 # A prefix holds one host's programs.  Building another host's into it would
 # leave a mix, and replacing a live toolchain should take a new --prefix.
-if test -f "$PREFIX/bin/clang$HOST_EXE"; then
+if test "$host_os" = linux && test -f "$PREFIX/bin/clang.exe"; then
+    die "$PREFIX/bin/clang.exe runs on Windows, not Linux; pass --host=<its arch> or another --prefix"
+elif test "$host_os" = mingw && is_elf "$PREFIX/bin/clang"; then
+    die "$PREFIX/bin/clang runs on Linux, not $host_arch Windows; pass --host=linux or another --prefix"
+elif test "$host_os" = mingw && test -f "$PREFIX/bin/clang$HOST_EXE"; then
     opt_v=$(pe_machine "$PREFIX/bin/clang$HOST_EXE")
     if test "$opt_v" != "$host_machine_value"; then
         opt_n=$(target_table | while IFS=' ' read -r a al be mn mv rest; do
@@ -739,7 +807,7 @@ stage3_record() {
 refresh_prefix() {
     prefix_runs=no prefix_default=
     test -f "$PREFIX/bin/clang$HOST_EXE" || return 0
-    if test "$host_arch" = "$build_arch"; then
+    if test -z "$cross_host"; then
         prefix_runs=yes
     else
         machine_runs "$host_machine_value"
@@ -934,6 +1002,26 @@ preset_target_compiler() {
         -DCMAKE_C_COMPILER_TARGET="$TARGET" \
         -DCMAKE_CXX_COMPILER_TARGET="$TARGET" \
         -DCMAKE_ASM_COMPILER_TARGET="$TARGET"
+}
+
+# stage1 driving a host stage's library build.  A Linux host's goes to lib,
+# where the stages look, not to GNUInstallDirs' lib64; for PIC see use_host.
+preset_host_compiler() {
+    if test "$host_os" = mingw; then
+        preset_target_compiler
+        return 0
+    fi
+    printf '%s\n' \
+        -DCMAKE_C_COMPILER="$stage1/bin/clang$BUILD_EXE" \
+        -DCMAKE_CXX_COMPILER="$stage1/bin/clang++$BUILD_EXE" \
+        -DCMAKE_ASM_COMPILER="$stage1/bin/clang$BUILD_EXE" \
+        -DCMAKE_AR="$stage1/bin/llvm-ar$BUILD_EXE" \
+        -DCMAKE_RANLIB="$stage1/bin/llvm-ranlib$BUILD_EXE" \
+        -DCMAKE_C_COMPILER_TARGET="$TARGET" \
+        -DCMAKE_CXX_COMPILER_TARGET="$TARGET" \
+        -DCMAKE_ASM_COMPILER_TARGET="$TARGET" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_INSTALL_LIBDIR=lib
 }
 
 # Static only. Anything shared here would put libc++.dll straight back.
@@ -1249,20 +1337,43 @@ stage1_cfg() {
     rm -f -- "$probe.c" "$probe.s"
 }
 
+# stage1 defaults to compiler-rt, libunwind and libc++, which it has for
+# mingw targets alone, so a Linux host's cfg names GCC's runtime and
+# libstdc++, which clang finds through this machine's GCC install.  The probe
+# compiles, links and runs a C++ program.
+stage1_linux_cfg() {
+    local probe=$builddir/.host-probe cfg out
+    mkdir -p -- "$builddir"
+    cfg=$stage1/bin/$(normalize "$TARGET").cfg
+    printf '%s\n' -rtlib=libgcc -unwindlib=libgcc -stdlib=libstdc++ > "$cfg.new.$$"
+    mv -f -- "$cfg.new.$$" "$cfg"
+    printf '#include <iostream>\nint main() { std::cout << "ok" << std::endl; }\n' > "$probe.cpp"
+    "$stage1/bin/clang++$BUILD_EXE" --target="$TARGET" "$probe.cpp" -o "$probe" ||
+        die "stage1 cannot link a C++ program for $TARGET through $cfg"
+    out=$("$probe") || die "$probe did not run"
+    test "$out" = ok || die "$probe printed '$out', expected 'ok'"
+    rm -f -- "$probe.cpp" "$probe"
+}
+
 # Every listed target's cfg, and the host's when a host stage runs: tools
-# and stage3 reach the host sysroot through it alone.
+# and stage3 reach the host sysroot, or a Linux host's runtime libraries,
+# through it alone.
 stage1_cfgs() {
     local t
     for t in $targets; do
         use_target "$t"
         stage1_cfg
     done
+    test -n "$host_stages_requested" || return 0
+    if test "$host_os" = linux; then
+        use_host
+        stage1_linux_cfg
+        return 0
+    fi
     case " $targets " in
         *" $host_triple "*) ;;
-        *) if test -n "$host_stages_requested"; then
-               use_target "$host_triple"
-               stage1_cfg
-           fi ;;
+        *) use_target "$host_triple"
+           stage1_cfg ;;
     esac
 }
 
@@ -1554,7 +1665,7 @@ PATCH
 # gendef and widl are programs for --host, built once per run, so they
 # install into $PREFIX/bin.  Built by stage1 with --host=$TARGET, the host's
 # triple here: the alternative compiler is MSYS gcc, whose output would carry
-# a msys-2.0.dll dependency.
+# a msys-2.0.dll dependency.  For a Linux host they are native builds.
 stage_tools() {
     log "stage2: mingw-w64 gendef and widl, for $TARGET"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -1563,7 +1674,7 @@ stage_tools() {
 
     autoconf_stage gendef "$MINGW_SRC/mingw-w64-tools/gendef" \
         "$PREFIX/bin/gendef$HOST_EXE" \
-        --host="$TARGET" \
+        $host_flag \
         --prefix="$PREFIX" \
         --enable-silent-rules \
         CFLAGS="-g -O3" \
@@ -1580,7 +1691,7 @@ stage_tools() {
     # at run time (tools.h:820), so the prefix stays movable.
     autoconf_stage widl "$MINGW_SRC/mingw-w64-tools/widl" \
         "$PREFIX/bin/$default_target-widl$HOST_EXE" \
-        --host="$TARGET" \
+        $host_flag \
         --target="$default_target" \
         --prefix="$PREFIX" \
         --enable-silent-rules \
@@ -1588,6 +1699,11 @@ stage_tools() {
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 
+    # On a Linux host an unprefixed widl would shadow one on PATH, such as
+    # wine's.
+    if test "$host_os" = linux; then
+        return 0
+    fi
     if test "$(owner_of "$default_target")" = yes; then
         bin_link "widl$HOST_EXE" "$default_target-widl$HOST_EXE"
     else
@@ -1706,7 +1822,7 @@ preset_lldb() {
             -DLLDB_PYTHON_EXT_SUFFIX="$py_ext_suffix" \
             -DPython3_EXECUTABLE="$buildpy/bin/python3$BUILD_EXE" \
             -DPython3_INCLUDE_DIRS="$pyroot/include/python$py_xy" \
-            -DPython3_LIBRARIES="$pyroot/lib/libpython$py_xy.dll.a" \
+            -DPython3_LIBRARIES="$py_library" \
             -DSWIG_EXECUTABLE="$swigroot/bin/swig$BUILD_EXE"
     else
         printf '%s\n' -DLLDB_ENABLE_PYTHON=OFF
@@ -1737,7 +1853,7 @@ stage_libxml2() {
     log "stage2: libxml2, static"
     checkout "$LIBXML2_SRC" https://github.com/GNOME/libxml2 "$LIBXML2_COMMIT"
     argv_begin
-    set -- $(preset_target_compiler) \
+    set -- $(preset_host_compiler) \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$xml2root" \
         -DCMAKE_C_COMPILER_WORKS=TRUE \
@@ -1837,7 +1953,7 @@ prune_dynload() {
     local built f
     built=$1/$(tr -d '\r\n' < "$1/pybuilddir.txt")
     test -d "$built" || die "$built is missing; CPython's build in $1 is incomplete"
-    for f in "$2"/lib/python3.*/lib-dynload/*.pyd; do
+    for f in "$2"/lib/python3.*/lib-dynload/*.pyd "$2"/lib/python3.*/lib-dynload/*.so; do
         test -f "$f" || continue
         test -e "$built/${f##*/}" || run rm -f -- "$f"
     done
@@ -1856,6 +1972,19 @@ check_python_imports() {
     done
     test $# -gt 0 || die "no programs in $root/bin"
     check_imports "$root" "$own" "$@"
+}
+
+# check_python_imports for a Linux host's CPython install $1.
+check_python_elf() {
+    local root=$1 f
+    set --
+    for f in "$root"/bin/* "$root"/lib/libpython*.so* "$root"/lib/python3.*/lib-dynload/*.so; do
+        if test ! -L "$f" && is_elf "$f"; then
+            set -- "$@" "$f"
+        fi
+    done
+    test $# -gt 0 || die "no programs in $root/bin"
+    check_needed "$root" "$@"
 }
 
 # CPython for this machine.  The host's configure needs it whatever the
@@ -1950,9 +2079,10 @@ pydeps_libffi() {
     checkout "$LIBFFI_SRC" https://github.com/libffi/libffi "$LIBFFI_COMMIT"
     autoreconf_once libffi "$LIBFFI_SRC"
     autoconf_stage libffi "$LIBFFI_SRC" "$pydeps/lib/libffi.a" \
-        --host="$TARGET" \
+        $host_flag \
         --prefix="$(winpath "$pydeps")" \
         --enable-static --disable-shared \
+        ${pic:+--with-pic} \
         --disable-docs \
         --disable-multi-os-directory \
         --enable-silent-rules \
@@ -1965,7 +2095,7 @@ pydeps_libffi() {
 pydeps_zlib() {
     checkout "$ZLIB_SRC" https://github.com/madler/zlib "$ZLIB_COMMIT"
     argv_begin
-    set -- $(preset_target_compiler) \
+    set -- $(preset_host_compiler) \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$pydeps" \
         -DCMAKE_C_COMPILER_WORKS=TRUE \
@@ -1985,7 +2115,7 @@ pydeps_bzip2() {
     rm -rf -- "$b"
     mkdir -p -- "$b" "$pydeps/lib" "$pydeps/include"
     for f in blocksort huffman crctable randtable compress decompress bzlib; do
-        run clang --target="$TARGET" -O2 -D_FILE_OFFSET_BITS=64 \
+        run clang --target="$TARGET" -O2 ${pic:+-fPIC} -D_FILE_OFFSET_BITS=64 \
             -c "$BZIP2_SRC/$f.c" -o "$b/$f.o"
     done
     run llvm-ar rcs "$b/libbz2.a" "$b"/*.o
@@ -2002,7 +2132,7 @@ pydeps_bzip2() {
 pydeps_xz() {
     checkout "$XZ_SRC" https://github.com/tukaani-project/xz "$XZ_COMMIT"
     argv_begin
-    set -- $(preset_target_compiler) \
+    set -- $(preset_host_compiler) \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$pydeps" \
         -DCMAKE_C_COMPILER_WORKS=TRUE \
@@ -2033,33 +2163,37 @@ pydeps_sqlite() {
     (CC_FOR_BUILD=$bootstrap_cc
      export CC_FOR_BUILD
      autoconf_stage sqlite "$SQLITE_SRC" "$pydeps/lib/libsqlite3.a" \
-         --host="$TARGET" \
+         $host_flag \
          --prefix="$(winpath "$pydeps")" \
          --disable-shared \
          --disable-tcl \
          --disable-readline \
          CC="clang --target=$TARGET" \
          CC_FOR_BUILD="$bootstrap_cc" \
-         AR=llvm-ar)
+         AR=llvm-ar \
+         ${pic:+"CFLAGS=-O2 -fPIC"})
 }
 
-# Configure is perl.  OpenSSL names its MinGW targets by arch, and a host
-# without one gets CPython without ssl.  --libdir: mingw64 installs into
-# lib64 otherwise.
+# Configure is perl.  OpenSSL names its MinGW and Linux targets by arch,
+# and a host without one gets CPython without ssl.  --libdir: mingw64 and
+# linux-x86_64 install into lib64 otherwise.  Configure takes -fPIC as a
+# compiler flag.
 pydeps_openssl() {
     local t configure_with=perl configure_script=Configure \
         make_targets=build_libs install_targets=install_dev
     need perl
     checkout "$OPENSSL_SRC" https://github.com/openssl/openssl "$OPENSSL_COMMIT"
-    case ${TARGET%%-*} in
-        x86_64) t=mingw64 ;;
-        i686) t=mingw ;;
-        aarch64) t=mingwarm64 ;;
+    case $host_os:${TARGET%%-*} in
+        mingw:x86_64) t=mingw64 ;;
+        mingw:i686) t=mingw ;;
+        mingw:aarch64) t=mingwarm64 ;;
+        linux:x86_64) t=linux-x86_64 ;;
+        linux:aarch64) t=linux-aarch64 ;;
         *) t= ;;
     esac
     if test -z "$t" ||
             ! grep -q "^ *\"$t\" *=>" "$OPENSSL_SRC/Configurations/10-main.conf"; then
-        log "pydeps: OpenSSL at $OPENSSL_COMMIT has no MinGW target for ${TARGET%%-*}"
+        log "pydeps: OpenSSL at $OPENSSL_COMMIT has no target for $TARGET"
         return 0
     fi
     autoconf_stage openssl "$OPENSSL_SRC" "$pydeps/lib/libcrypto.a" \
@@ -2068,7 +2202,8 @@ pydeps_openssl() {
         --libdir=lib \
         no-shared no-docs no-tests \
         CC="clang --target=$TARGET" \
-        AR=llvm-ar RANLIB=llvm-ranlib
+        AR=llvm-ar RANLIB=llvm-ranlib \
+        ${pic:+-fPIC}
 }
 
 # CPython for the host, into $PREFIX/python.  Every dependency's flags are
@@ -2076,7 +2211,7 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem=
+    local d ldflags record_extra msystem= z=zs
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -2091,13 +2226,28 @@ stage_python() {
     # pulls it in.  They go in LDFLAGS: module links omit LIBS, and _hashlib
     # links -lcrypto alone.  LDFLAGS comes first on the line, which lld
     # allows, since it resolves archives in any order.
+    #
+    # On a Linux host python3 finds libpython through $ORIGIN: make turns $$
+    # into $, and the backslash keeps the link's shell from expanding it.
+    # zlib names its static library zs on Windows alone.
     ldflags=-s
+    if test "$host_os" = linux; then
+        ldflags='-s -Wl,-rpath,\$$ORIGIN/../lib'
+        z=z
+    fi
     if test -f "$pydeps/lib/libssl.a"; then
         ldflags="$ldflags $(sed -n 's/^Libs\.private: *//p' "$pydeps/lib/pkgconfig/libcrypto.pc" | tr -d '\r')"
         set -- --with-openssl="$d"
     else
         log "python: no OpenSSL for $TARGET, so no ssl module"
         set -- py_cv_module__ssl=n/a py_cv_module__hashlib=n/a
+    fi
+    # configure would link this machine's ncurses, gdbm, Tk, libuuid and
+    # libzstd into these.
+    if test "$host_os" = linux; then
+        set -- "$@" py_cv_module__curses=n/a py_cv_module__curses_panel=n/a \
+            py_cv_module__dbm=n/a py_cv_module__gdbm=n/a \
+            py_cv_module__tkinter=n/a py_cv_module__uuid=n/a py_cv_module__zstd=n/a
     fi
     record_extra=$(cat -- "$pydeps"/lib/*.a | cksum)
     mkdir -p -- "$pyroot" "$PREFIX/bin"
@@ -2108,13 +2258,13 @@ stage_python() {
     # and MSYS's uname says MINGW only under a MinGW MSYSTEM.  Anything
     # else gives MACHDEP msys_nt-..., not win32.  configure exports the
     # assignment before it asks.  From Linux it is a cross build, named
-    # after --host.
+    # after --host.  A Linux host is a native build.
     if test "$build_os" = windows; then
         msystem=MSYSTEM=MINGW64
     fi
     autoconf_stage python "$PYTHON_SRC" "$pyroot/bin/python3$HOST_EXE" \
         ${build_arch:+--build=$build_arch-w64-mingw32} \
-        --host="$TARGET" \
+        $host_flag \
         $msystem \
         --prefix="$pyroot" \
         --enable-shared \
@@ -2125,7 +2275,7 @@ stage_python() {
         --without-system-libmpdec \
         --without-readline \
         LIBFFI_CFLAGS="-I$d/include" LIBFFI_LIBS="-L$d/lib -lffi" \
-        ZLIB_CFLAGS="-I$d/include" ZLIB_LIBS="-L$d/lib -lzs" \
+        ZLIB_CFLAGS="-I$d/include" ZLIB_LIBS="-L$d/lib -l$z" \
         BZIP2_CFLAGS="-I$d/include" BZIP2_LIBS="-L$d/lib -lbz2" \
         LIBLZMA_CFLAGS="-I$d/include -DLZMA_API_STATIC" LIBLZMA_LIBS="-L$d/lib -llzma" \
         LIBSQLITE3_CFLAGS="-I$d/include" LIBSQLITE3_LIBS="-L$d/lib -lsqlite3" \
@@ -2135,6 +2285,14 @@ stage_python() {
         AR=llvm-ar RANLIB=llvm-ranlib WINDRES="$rc" \
         "$@"
     prune_dynload "$builddir/python" "$pyroot"
+    if test "$host_os" = linux; then
+        check_python_elf "$pyroot"
+        # liblldb's RUNPATH is $ORIGIN/../lib, which is $PREFIX/lib.
+        python_values
+        mkdir -p -- "$PREFIX/lib"
+        bin_link "$py_soname" "../python/lib/$py_soname" "$PREFIX/lib"
+        return 0
+    fi
     check_python_imports "$pyroot"
 
     # liblldb loads libpython by name, and Windows looks beside lldb.exe.
@@ -2145,7 +2303,8 @@ stage_python() {
     fi
 }
 
-# py_xy (3.14) and py_ext_suffix, from the host's CPython in $pyroot.
+# py_xy (3.14), py_ext_suffix and py_library, which liblldb links, from the
+# host's CPython in $pyroot; for a Linux host also libpython's py_soname.
 python_values() {
     local f n=0
     for f in "$pyroot"/lib/python3.*/_sysconfigdata*.py; do
@@ -2159,9 +2318,16 @@ python_values() {
     py_xy=${py_xy##*/python}
     py_ext_suffix=$(sed -n "s/.*'EXT_SUFFIX': '\([^']*\)'.*/\1/p" "$py_sysconfig")
     test -n "$py_ext_suffix" || die "no EXT_SUFFIX in $py_sysconfig"
-    for f in "$pyroot/include/python$py_xy/Python.h" \
-             "$pyroot/lib/libpython$py_xy.dll.a" \
-             "$pyroot/bin/libpython$py_xy.dll"; do
+    if test "$host_os" = linux; then
+        py_soname=$(sed -n "s/.*'INSTSONAME': '\([^']*\)'.*/\1/p" "$py_sysconfig")
+        test -n "$py_soname" || die "no INSTSONAME in $py_sysconfig"
+        py_library=$pyroot/lib/libpython$py_xy.so
+        set -- "$pyroot/lib/$py_soname"
+    else
+        py_library=$pyroot/lib/libpython$py_xy.dll.a
+        set -- "$pyroot/bin/libpython$py_xy.dll"
+    fi
+    for f in "$pyroot/include/python$py_xy/Python.h" "$py_library" "$@"; do
         test -f "$f" || die "no $f; run python"
     done
 }
@@ -2242,25 +2408,36 @@ install_new() {
     mv -f -- "$3.new.$$" "$3"
 }
 
-# A host other than this machine.  CMAKE_SYSTEM_NAME turns on
+# A cross_host.  CMAKE_SYSTEM_NAME turns on
 # CMAKE_CROSSCOMPILING, which makes LLVM build its tablegens in a NATIVE
 # sub-build (llvm/CMakeLists.txt:1016-1018, 1357-1360).  Cross mode gives that
 # build no compiler (CrossCompile.cmake:23-33), so it would take whatever cc
 # PATH finds; and Auto LLDB options there would link whatever they see.
 # $1 is the ';'-list of the sub-build's flags.
 preset_cross_host() {
-    test "$host_arch" != "$build_arch" || return 0
+    test -n "$cross_host" || return 0
     printf '%s\n' \
         -DCMAKE_SYSTEM_NAME=Windows \
         -DCMAKE_SYSTEM_PROCESSOR="$host_processor" \
         -DCROSS_TOOLCHAIN_FLAGS_NATIVE="$1"
 }
 
+# preset_static_link for a mingw host.  A Linux host links libstdc++
+# statically into executables and shared libraries alike
+# (HandleLLVMStdlib.cmake), and glibc and libgcc_s shared.
+preset_host_link() {
+    if test "$host_os" = mingw; then
+        preset_static_link "$@"
+    else
+        printf '%s\n' -DLLVM_STATIC_LINK_CXX_STDLIB=ON
+    fi
+}
+
 stage_stage3() {
     log "stage3: final toolchain for $TARGET, default target $default_target"
     resolve_resource_dirs
     local cflags= ldflags= host native= ncc ncxx f
-    if test "$WITH_LIBXML2" = 1; then
+    if test "$WITH_LIBXML2" = 1 && test "$host_os" = mingw; then
         cflags=-DLIBXML_STATIC
         ldflags=-lbcrypt
     fi
@@ -2268,7 +2445,7 @@ stage_stage3() {
     # CMAKE_HOST_SYSTEM_PROCESSOR, which names the build machine.
     host=$(normalize "$TARGET")
     # Computed here: a die inside 'set -- $(...)' would not stop the script.
-    if test "$host_arch" != "$build_arch"; then
+    if test -n "$cross_host"; then
         need "$bootstrap_cc" "$bootstrap_cxx"
         ncc=$(compiler_path "$bootstrap_cc")
         ncxx=$(compiler_path "$bootstrap_cxx")
@@ -2289,17 +2466,19 @@ stage_stage3() {
     #
     # LLD_DEFAULT_LD_LLD_IS_MINGW: ld.lld without -m runs the MinGW driver
     # instead of the ELF one (DriverDispatcher.cpp:51-81).
+    #
+    # A Linux host has no sysroot and no resource compiler.
     argv_begin
     set -- $(preset_no_autodeps; preset_no_dylib; preset_libxml2; preset_lldb; \
-             preset_static_link "$cflags" "$ldflags"; preset_cross_host "$native") \
+             preset_host_link "$cflags" "$ldflags"; preset_cross_host "$native") \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-        -DCMAKE_SYSROOT="$sysroot" \
+        ${sysroot:+"-DCMAKE_SYSROOT=$sysroot"} \
         -DCMAKE_C_COMPILER="$stage1/bin/clang$BUILD_EXE" \
         -DCMAKE_CXX_COMPILER="$stage1/bin/clang++$BUILD_EXE" \
         -DCMAKE_AR="$stage1/bin/llvm-ar$BUILD_EXE" \
         -DCMAKE_RANLIB="$stage1/bin/llvm-ranlib$BUILD_EXE" \
-        -DCMAKE_RC_COMPILER="$stage1/bin/llvm-rc$BUILD_EXE" \
+        ${rc:+"-DCMAKE_RC_COMPILER=$stage1/bin/llvm-rc$BUILD_EXE"} \
         -DCMAKE_C_COMPILER_TARGET="$TARGET" \
         -DCMAKE_CXX_COMPILER_TARGET="$TARGET" \
         -DLLVM_ENABLE_PROJECTS="$LLVM_PROJECTS" \
@@ -2354,8 +2533,9 @@ check_imports() {
 $bad"
 }
 
-# Dies unless every object in files $3..., archive members included, has PE
-# machine $1, the IMAGE_FILE_MACHINE_ suffix.  $2 names the files.
+# Dies unless every object in files $3..., archive members included, has
+# machine $1, the suffix of PE's IMAGE_FILE_MACHINE_ or ELF's EM_ name.  $2
+# names the files.
 check_machine() {
     local want=$1 what=$2 out bad
     shift 2
@@ -2363,9 +2543,9 @@ check_machine() {
         die "llvm-readobj cannot read $what"
     out=$(printf '%s\n' "$out" | awk '
         /^File: / { f = substr($0, 7) }
-        /^  Machine: IMAGE_FILE_MACHINE_/ {
+        /^  Machine: (IMAGE_FILE_MACHINE_|EM_)/ {
             m = $2
-            sub(/^IMAGE_FILE_MACHINE_/, "", m)
+            sub(/^(IMAGE_FILE_MACHINE_|EM_)/, "", m)
             print m, f
         }')
     test -n "$out" || die "$what: llvm-readobj reports no machine"
@@ -2374,11 +2554,91 @@ check_machine() {
 $bad"
 }
 
+# What a Linux host's programs may need from the system: glibc, and
+# libgcc_s, which -unwindlib=libgcc links shared.  libstdc++ is absent:
+# stage3 links it statically, and nothing else here is C++.  ld-linux's
+# name varies by arch and is matched apart.
+ELF_SYSTEM_LIBS="libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1
+libutil.so.1 libgcc_s.so.1"
+
+# Dies naming every ELF file among $2... that needs a library outside
+# ELF_SYSTEM_LIBS and the sonames among $2..., has a RUNPATH or RPATH entry
+# that does not start at $ORIGIN, or cannot find one of those sonames
+# through its own RUNPATH.  $1 names the files.
+check_needed() {
+    local what=$1 out bad= kind f lib rp rest dir
+    shift
+    out=$("$stage1/bin/llvm-readobj$BUILD_EXE" --dynamic-table "$@") ||
+        die "llvm-readobj cannot read $what"
+    # Lines "bad<TAB>file: what", or "own<TAB>file<TAB>soname<TAB>runpath"
+    # for a soname among the files, checked below.
+    out=$(printf '%s\n' "$out" | awk -v sys=" $(printf '%s ' $ELF_SYSTEM_LIBS)" '
+        function val(s) { sub(/^[^[]*\[/, "", s); sub(/\][^]]*$/, "", s); return s }
+        /^File: / { f = substr($0, 7); next }
+        $2 == "SONAME" { own[val($0)] = 1 }
+        $2 == "NEEDED" { k++; nf[k] = f; nl[k] = val($0) }
+        $2 == "RUNPATH" || $2 == "RPATH" {
+            rp[f] = val($0)
+            n = split(rp[f], p, ":")
+            for (i = 1; i <= n; i++)
+                if (substr(p[i], 1, 7) != "$ORIGIN")
+                    bad[f] = bad[f] " " $2 "=" p[i]
+        }
+        END {
+            for (i = 1; i <= k; i++) {
+                l = nl[i]
+                if (l in own)
+                    printf "own\t%s\t%s\t%s\n", nf[i], l, rp[nf[i]]
+                else if (!index(sys, " " l " ") && l !~ /^ld-linux.*\.so\.[0-9]+$/)
+                    bad[nf[i]] = bad[nf[i]] " " l
+            }
+            for (f in bad)
+                printf "bad\t%s:%s\n", f, bad[f]
+        }')
+    while IFS='	' read -r kind f lib rp; do
+        case $kind in
+            bad) bad="$bad
+$f" ;;
+            own) rest=${rp:+$rp:}
+                 while test -n "$rest"; do
+                     dir=${rest%%:*}
+                     rest=${rest#*:}
+                     dir=${f%/*}${dir#'$ORIGIN'}
+                     if test -e "$dir/$lib"; then
+                         continue 2
+                     fi
+                 done
+                 bad="$bad
+$f: $lib is not found through RUNPATH '$rp'" ;;
+        esac
+    done <<EOF
+$out
+EOF
+    test -z "$bad" || die "$what is not self-contained:$bad"
+}
+
+# scan_prefix_pe for a Linux host, over every ELF file in $PREFIX/bin,
+# $PREFIX/lib and the CPython install.  Links are skipped: their targets
+# are among the files, and _lldb's is liblldb.
+scan_prefix_elf() {
+    local f
+    set --
+    for f in "$PREFIX"/bin/* "$PREFIX"/lib/*.so* "$pyroot"/bin/* \
+             "$pyroot"/lib/libpython*.so* "$pyroot"/lib/python3.*/lib-dynload/*.so; do
+        if test ! -L "$f" && is_elf "$f"; then
+            set -- "$@" "$f"
+        fi
+    done
+    test $# -gt 0 || die "no programs in $PREFIX/bin"
+    check_needed "$PREFIX/bin, $PREFIX/lib and $pyroot" "$@"
+    check_machine "$host_machine" "$PREFIX/bin, $PREFIX/lib and $pyroot" "$@"
+}
+
 # Every program in $PREFIX/bin and every module of $PREFIX/python imports
 # only system DLLs and DLLs among them, and every real one runs on the host.
 # lldb's _lldb module is a copy of liblldb.dll, so it imports what lldb.exe
 # does.
-scan_prefix_bin() {
+scan_prefix_pe() {
     local f own=
     set --
     for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll \
@@ -2401,6 +2661,14 @@ scan_prefix_bin() {
         fi
     done
     check_machine "$host_machine" "$PREFIX/bin and $pyroot" "$@"
+}
+
+scan_prefix_bin() {
+    if test "$host_os" = linux; then
+        scan_prefix_elf
+    else
+        scan_prefix_pe
+    fi
     printf '*\n' > "$PREFIX/.rsync-exclude.new.$$"
     mv -f -- "$PREFIX/.rsync-exclude.new.$$" "$PREFIX/.rsync-exclude"
 }
@@ -2483,7 +2751,7 @@ $a"
 
 stage_verify() {
     local t=$builddir/verify rd u clean tmp built_lto a m n out lib owner norm \
-        runs bin_dlls emu sse x86 f builtins wine_path=
+        runs bin_dlls emu sse x86 f builtins widl wine_path=
     log "verify: $TARGET"
     resolve_resource_dirs
     # env -i so that neither msys2 nor an older prefix can satisfy an import
@@ -2710,9 +2978,9 @@ IDL
      set --
      for n in cc c++ gcc g++ clang clang++; do
          set -- "$@" "$TARGET-$n"
-         if test "$owner" = yes; then
-             set -- "$@" "$n"
-         fi
+         case $owner,$host_os,$n in
+             yes,mingw,*|yes,*,clang*) set -- "$@" "$n" ;;
+         esac
      done
      for n in "$@"; do
          out=$(clean_run "$u/bin/$n$HOST_EXE" -print-target-triple) || die "$n does not run"
@@ -2733,7 +3001,12 @@ IDL
      clean_run "$u/bin/$TARGET-dlltool$HOST_EXE" -d t.def -l t-def.a
      check_machine "$t_machine" "$TARGET-dlltool output" t-def.a
 
-     if test -e "$PREFIX/bin/widl$HOST_EXE"; then
+     if test "$host_os" = linux; then
+         widl=$prefix_default-widl
+     else
+         widl=widl$HOST_EXE
+     fi
+     if test -e "$PREFIX/bin/$widl"; then
          log "verify: $TARGET-widl"
          test -e "$PREFIX/bin/$TARGET-widl$HOST_EXE" || die "no $TARGET-widl in $PREFIX/bin; run links"
          clean_run "$u/bin/$TARGET-widl$HOST_EXE" -h -p x.idl
@@ -2753,7 +3026,7 @@ IDL
 
      log "verify: wrappers"
      verify_wrappers "$TARGET-"
-     if test "$owner" = yes; then
+     if test "$owner" = yes && test "$host_os" = mingw; then
          verify_wrappers ""
      fi
 
@@ -2960,7 +3233,84 @@ wrapper_marker="cross-llvm wrapper"
 # ELF.  WIDL_INCLUDE, relative to the wrapper's directory, goes after the
 # caller's arguments as -I and -L: widl adds its own directories after every
 # -I (widl.c:703-718) and takes options after file names.
+#
+# On a Linux host the wrapper execs TOOL, which keeps the pid, signals and
+# exit status, and FLAGS lists one string literal per argument.  Its
+# directory comes from /proc/self/exe, which resolves a symlink to the
+# wrapper.
 write_wrapper_source() {
+    if test "$host_os" = linux; then
+        cat > "$1" <<C
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+__attribute__((used)) static const char marker[] = "$wrapper_marker";
+
+#ifdef LD_EMULATION
+static const char *const flags[] = { "-m", LD_EMULATION };
+#else
+static const char *const flags[] = { FLAGS };
+#endif
+
+static char *concat(const char *a, const char *b)
+{
+    char *s = malloc(strlen(a) + strlen(b) + 1);
+    if (!s)
+        exit(127);
+    strcpy(s, a);
+    strcat(s, b);
+    return s;
+}
+
+int main(int argc, char **argv)
+{
+    static char dir[4096];
+    ssize_t n = readlink("/proc/self/exe", dir, sizeof dir);
+    size_t i, j = 0, nflags = sizeof flags / sizeof *flags;
+    const char **args;
+    char *tool;
+
+    if (n <= 0 || (size_t)n >= sizeof dir) {
+        fprintf(stderr, "%s: cannot find its own directory\n", argv[0]);
+        return 127;
+    }
+    dir[n] = 0;
+    strrchr(dir, '/')[1] = 0;
+    tool = concat(dir, TOOL);
+#ifdef LD_EMULATION
+    for (i = 1; i < (size_t)argc; i++)
+        if (!strcmp(argv[i], "-m"))
+            nflags = 0;
+#endif
+    /* TOOL, flags, the caller's arguments, widl's four, NULL. */
+    args = malloc((nflags + argc + 5) * sizeof *args);
+    if (!args)
+        return 127;
+    args[j++] = tool;
+    for (i = 0; i < nflags; i++)
+        args[j++] = flags[i];
+    for (i = 1; i < (size_t)argc; i++)
+        args[j++] = argv[i];
+#ifdef WIDL_INCLUDE
+    {
+        char *inc = concat(dir, WIDL_INCLUDE);
+        args[j++] = "-I";
+        args[j++] = inc;
+        args[j++] = "-L";
+        args[j++] = inc;
+    }
+#endif
+    args[j] = NULL;
+    execv(tool, (char *const *)args);
+    fprintf(stderr, "%s: cannot run %s: %s\n", argv[0], tool, strerror(errno));
+    return 127;
+}
+C
+        return 0
+    fi
     cat > "$1" <<C
 #include <windows.h>
 #include <stdio.h>
@@ -3101,14 +3451,23 @@ make_wrapper() {
             ! grep -qF -- "$wrapper_marker" "$d/$name"; then
         die "$d/$name is no wrapper of $self; refusing to replace it"
     fi
-    printf '#define TOOL L"%s"\n%s\n' "$tool" "$3" > "$h"
     # stage1 with the host's sysroot named: $PREFIX/bin/clang may not run
     # here, and without --target it builds for the default target.  lld's
     # MinGW driver writes no timestamp only when told (MinGW/Driver.cpp:403),
-    # and the comparison below needs identical builds.
-    run "$stage1/bin/clang$BUILD_EXE" --no-default-config --target="$host_triple" \
-        --sysroot="$PREFIX/$host_triple" -O2 -Wl,--no-insert-timestamp \
-        -include "$h" "$w/wrapper.c" -o "$d/$name.new"
+    # and the comparison below needs identical builds.  A Linux host's
+    # runtime is named here because stage1's cfg for it is written only on
+    # runs with a host stage.
+    if test "$host_os" = linux; then
+        printf '#define TOOL "%s"\n%s\n' "$tool" "$3" > "$h"
+        run "$stage1/bin/clang$BUILD_EXE" --no-default-config --target="$host_triple" \
+            -rtlib=libgcc -unwindlib=libgcc -O2 \
+            -include "$h" "$w/wrapper.c" -o "$d/$name.new"
+    else
+        printf '#define TOOL L"%s"\n%s\n' "$tool" "$3" > "$h"
+        run "$stage1/bin/clang$BUILD_EXE" --no-default-config --target="$host_triple" \
+            --sysroot="$PREFIX/$host_triple" -O2 -Wl,--no-insert-timestamp \
+            -include "$h" "$w/wrapper.c" -o "$d/$name.new"
+    fi
     if test -f "$d/$name" && test ! -L "$d/$name" && cmp -s -- "$d/$name.new" "$d/$name"; then
         rm -f -- "$d/$name.new"
     else
@@ -3119,15 +3478,19 @@ make_wrapper() {
 }
 
 stage_links() {
-    local n p owner emu real dll d=$PREFIX/bin
+    local n p owner bare emu real dll d=$PREFIX/bin
     log "stage3: names for $TARGET"
     test -x "$d/clang$HOST_EXE" || die "no clang in $d; run stage3 first"
     check_prefix_backend "$TARGET"
     owner=$(owner_of "$TARGET")
     # Only the default target's run gets the unprefixed names; the others'
-    # would make them compile for another target.
+    # would make them compile for another target.  On a Linux host they would
+    # replace this machine's own cc, ld and the rest on PATH.
+    bare=$owner
     if test "$owner" = no; then
         log "links: $TARGET is not $d/clang's default target, so the unprefixed names stay as they are"
+    elif test "$host_os" = linux; then
+        bare=no
     fi
 
     # clang reads its own argv[0]: a name ending in a driver suffix, cc, c++,
@@ -3139,7 +3502,7 @@ stage_links() {
     for n in cc c++ gcc g++ clang clang++; do
         bin_link "$TARGET-$n$HOST_EXE" "clang$HOST_EXE"
     done
-    if test "$owner" = yes; then
+    if test "$bare" = yes; then
         for n in cc c++ gcc g++; do
             bin_link "$n$HOST_EXE" "clang$HOST_EXE"
         done
@@ -3157,7 +3520,7 @@ stage_links() {
              size:llvm-size strings:llvm-strings strip:llvm-strip \
              windres:llvm-windres; do
         bin_link "$TARGET-${p%%:*}$HOST_EXE" "${p#*:}$HOST_EXE"
-        if test "$owner" = yes; then
+        if test "$bare" = yes; then
             bin_link "${p%%:*}$HOST_EXE" "${p#*:}$HOST_EXE"
         fi
     done
@@ -3174,11 +3537,18 @@ stage_links() {
     mkdir -p -- "$builddir/wrappers"
     write_wrapper_source "$builddir/wrappers/wrapper.c"
     emu=$(lld_emulation "$TARGET")
-    make_wrapper "$TARGET-c99$HOST_EXE" "clang$HOST_EXE" "#define FLAGS L\" --target=$TARGET -std=c99\""
-    make_wrapper "$TARGET-c11$HOST_EXE" "clang$HOST_EXE" "#define FLAGS L\" --target=$TARGET -std=c11\""
-    make_wrapper "$TARGET-as$HOST_EXE" "clang$HOST_EXE" "#define FLAGS L\" --target=$TARGET -c -x assembler\""
-    make_wrapper "$TARGET-ld$HOST_EXE" "ld.lld$HOST_EXE" "#define LD_EMULATION L\"$emu\""
-    if test "$owner" = yes; then
+    if test "$host_os" = linux; then
+        make_wrapper "$TARGET-c99" clang "#define FLAGS \"--target=$TARGET\", \"-std=c99\""
+        make_wrapper "$TARGET-c11" clang "#define FLAGS \"--target=$TARGET\", \"-std=c11\""
+        make_wrapper "$TARGET-as" clang "#define FLAGS \"--target=$TARGET\", \"-c\", \"-x\", \"assembler\""
+        make_wrapper "$TARGET-ld" ld.lld "#define LD_EMULATION \"$emu\""
+    else
+        make_wrapper "$TARGET-c99$HOST_EXE" "clang$HOST_EXE" "#define FLAGS L\" --target=$TARGET -std=c99\""
+        make_wrapper "$TARGET-c11$HOST_EXE" "clang$HOST_EXE" "#define FLAGS L\" --target=$TARGET -std=c11\""
+        make_wrapper "$TARGET-as$HOST_EXE" "clang$HOST_EXE" "#define FLAGS L\" --target=$TARGET -c -x assembler\""
+        make_wrapper "$TARGET-ld$HOST_EXE" "ld.lld$HOST_EXE" "#define LD_EMULATION L\"$emu\""
+    fi
+    if test "$bare" = yes; then
         make_wrapper "c99$HOST_EXE" "clang$HOST_EXE" '#define FLAGS L" -std=c99"'
         make_wrapper "c11$HOST_EXE" "clang$HOST_EXE" '#define FLAGS L" -std=c11"'
         make_wrapper "as$HOST_EXE" "clang$HOST_EXE" '#define FLAGS L" -c -x assembler"'
@@ -3189,10 +3559,19 @@ stage_links() {
     # argv[0] (widl.c:699), and a later -b wins (545-547).  --nostdinc drops
     # the default target's include dir, and with it the typelib search in
     # widl's libdir (widl.c:673-684), which -L restores.  A user's own
-    # --nostdinc still gets the sysroot -I.
+    # --nostdinc still gets the sysroot -I.  A Linux host has no unprefixed
+    # widl.
     if test -e "$d/$TARGET-widl$HOST_EXE" && test ! -L "$d/$TARGET-widl$HOST_EXE" &&
             ! grep -qF -- "$wrapper_marker" "$d/$TARGET-widl$HOST_EXE"; then
         :
+    elif test "$host_os" = linux; then
+        real=$prefix_default-widl
+        if test -e "$d/$real"; then
+            make_wrapper "$TARGET-widl" "$real" "#define FLAGS \"-b\", \"$TARGET\", \"--nostdinc\"
+#define WIDL_INCLUDE \"../$TARGET/include\""
+        else
+            log "links: no $real in $d, so no $TARGET-widl; run tools"
+        fi
     elif test -e "$d/widl$HOST_EXE"; then
         real=widl$HOST_EXE
         if test -L "$d/widl$HOST_EXE"; then
@@ -3338,7 +3717,8 @@ for s in $requested; do
 done
 
 # Checked before any stage, not when tools or stage3 trips over it.
-if test -n "$host_stages_requested" && test ! -f "$PREFIX/$host_triple/lib/libc++.a"; then
+if test -n "$host_stages_requested" && test "$host_os" = mingw &&
+        test ! -f "$PREFIX/$host_triple/lib/libc++.a"; then
     case " $targets " in
         *" $host_triple "*) ;;
         *) die "$PREFIX/$host_triple has no libc++.a for the host programs; add $host_arch to --target" ;;
@@ -3374,8 +3754,8 @@ for s in $stages; do
         swig|buildpython)
             "stage_$s" ;;
         tools|libxml2|pydeps|python|lcov|stage3)
-            use_target "$host_triple"
-            log "$s: host $TARGET, sysroot $sysroot, build $builddir"
+            use_host
+            log "$s: host $TARGET${sysroot:+, sysroot $sysroot}, build $builddir"
             "stage_$s"
             if test "$s" = stage3; then
                 refresh_prefix
