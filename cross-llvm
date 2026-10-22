@@ -209,6 +209,12 @@ is_elf() {
         test "$(od -An -tx1 -N4 -- "$1" 2>/dev/null | tr -d ' \n')" = 7f454c46
 }
 
+# True when $1 starts with MZ, as a PE file does.
+is_pe() {
+    test -f "$1" &&
+        test "$(od -An -tx1 -N2 -- "$1" 2>/dev/null | tr -d ' \n')" = 4d5a
+}
+
 # Sets TARGET and what follows from it.  Nothing reads them before this runs.
 use_target() {
     TARGET=$1
@@ -717,14 +723,63 @@ elif test "$host_os" = mingw && test -f "$PREFIX/bin/clang$HOST_EXE"; then
     unset opt_v opt_n
 fi
 
+# Runs $@ under env -i with what stage_verify sets up; it says why.  On
+# Windows PATH, TMP and SYSTEMROOT, so only stage_verify calls it there.
+# Elsewhere PATH, HOME and wine's settings; the program, the first argument
+# that is not NAME=value, runs through wine when it is a PE file.  The DLL
+# overrides stop wine offering to install Mono and Gecko, and loading
+# display drivers, which without a display only print errors.  Defined
+# here, before refresh_prefix runs at the top level.
+clean_env() {
+    local n=$# a found=
+    if test "$build_os" = windows; then
+        env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "$@"
+        return
+    fi
+    # Rotates $@ once, putting $wine in front of the program.
+    while test $n -gt 0; do
+        a=$1
+        shift
+        n=$((n - 1))
+        if test -z "$found"; then
+            case $a in
+                *=*) ;;
+                *) found=1
+                   if is_pe "$a"; then
+                       test -n "${wine:-}" || die "nothing runs PE file $a here"
+                       set -- "$@" "$wine"
+                   fi ;;
+            esac
+        fi
+        set -- "$@" "$a"
+    done
+    env -i "${clean:-PATH=/usr/bin:/bin}" "HOME=$HOME" \
+        ${WINEPREFIX:+"WINEPREFIX=$WINEPREFIX"} ${wine_path:+"WINEPATH=$wine_path"} \
+        WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml,winewayland.drv,winex11.drv=' "$@"
+}
+
+clean_run() {
+    run clean_env "$@"
+}
+
+# Runs one of the prefix's programs, through clean_env off Windows.
+prefix_exec() {
+    if test "$build_os" = windows; then
+        "$@"
+    else
+        clean_env "$@"
+    fi
+}
+
 # GetMachineTypeAttributes for PE Machine $1, into machine_rc: 0 when it runs
 # here, natively or emulated, 1 when it does not, 2 when the API is missing
 # (Windows before build 22000) or fails.  Built by the bootstrap compiler, the
 # one compiler sure to make programs for this machine: stage1 needs a sysroot
-# for it, which a cross prefix may lack.  On Linux wine_runs answers, 0 or 1.
+# for it, which a cross prefix may lack.  Off Windows wine_runs answers, 0
+# or 1.
 machine_runs() {
     local d=$topdir/.machine-probe
-    if test "$build_os" = linux; then
+    if test "$build_os" != windows; then
         machine_rc=1
         if wine_runs "$1"; then
             machine_rc=0
@@ -769,38 +824,41 @@ C
     esac
 }
 
-# True when this Linux machine runs PE Machine $1: binfmt_misc hands files
-# starting MZ to wine, and wine runs $1 on this CPU without an emulator.
-# ARM64 on aarch64 is unverified.  The first time it is true, wineboot
-# creates or updates the wine prefix, whose messages would otherwise land
-# in the first output verify captures.
+# True when wine runs PE Machine $1 here: the wine prefix holds a cmd.exe
+# for $1, and it runs.  Asked of wine because the answer differs by build:
+# wine on FreeBSD 15 runs no i386 programs, and wine on aarch64 is untested.
+# The first call picks wine and runs wineboot, which creates or updates the
+# prefix and whose messages would otherwise land in the first output verify
+# captures.  FreeBSD's wine script dies without the i386 package, and its
+# wine64 script starts a new prefix through it; wine64.bin runs alone.
 wine_runs() {
-    local f
-    case ${build_triple%%-*}:$1 in
-        x86_64:0x8664|x86_64:0x14c|aarch64:0xaa64) ;;
-        *) return 1 ;;
-    esac
+    local d f rc
     if test -z "${wine_checked:-}"; then
-        wine_checked=1 wine_interp=
-        if test "$(cat /proc/sys/fs/binfmt_misc/status 2>/dev/null)" = enabled; then
-            for f in /proc/sys/fs/binfmt_misc/*; do
-                case ${f##*/} in status|register) continue ;; esac
-                test "$(sed -n 1p "$f")" = enabled || continue
-                test "$(sed -n 's/^magic //p' "$f")" = 4d5a || continue
-                wine_interp=$(sed -n 's/^interpreter //p' "$f")
-                case ${wine_interp##*/} in
-                    *wine*) test -x "$wine_interp" && break ;;
-                esac
-                wine_interp=
-            done
-        fi
-        if test -n "$wine_interp"; then
-            run clean_env "$wine_interp" wineboot -i || die "wineboot -i failed"
+        wine_checked=1 wine=
+        for f in wine wine64.bin; do
+            f=$(command -v "$f") || continue
+            if "$f" --version >/dev/null 2>&1; then
+                wine=$f
+                break
+            fi
+        done
+        if test -n "$wine"; then
+            run clean_env "$wine" wineboot -i || die "$wine wineboot -i failed"
         else
-            log "no binfmt_misc entry runs PE files through wine; Windows programs will be built only"
+            log "no wine or wine64.bin runs here; Windows programs will be built only"
         fi
     fi
-    test -n "$wine_interp"
+    test -n "$wine" || return 1
+    for d in system32 syswow64; do
+        f=${WINEPREFIX:-$HOME/.wine}/drive_c/windows/$d/cmd.exe
+        test -f "$f" && test "$(pe_machine "$f")" = "$1" || continue
+        rc=0
+        clean_env "$wine" "$f" /c exit 7 >/dev/null 2>&1 || rc=$?
+        if test $rc = 7; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # $1 from stage3's argument record for this prefix and host: what the
@@ -828,7 +886,7 @@ refresh_prefix() {
         fi
     fi
     if test $prefix_runs = yes; then
-        prefix_default=$("$PREFIX/bin/clang$HOST_EXE" --no-default-config -print-target-triple) ||
+        prefix_default=$(prefix_exec "$PREFIX/bin/clang$HOST_EXE" --no-default-config -print-target-triple) ||
             die "$PREFIX/bin/clang$HOST_EXE does not run"
         prefix_default=${prefix_default%"$CR"}
     else
@@ -859,7 +917,7 @@ normalize() {
             die "stage1 is not built, and $PREFIX/bin/clang$HOST_EXE cannot run here"
         c=$PREFIX/bin/clang$HOST_EXE
     fi
-    out=$("$c" --no-default-config --target="$1" -print-target-triple) ||
+    out=$(prefix_exec "$c" --no-default-config --target="$1" -print-target-triple) ||
         die "$c cannot normalize $1"
     printf '%s\n' "${out%"$CR"}"
 }
@@ -2926,34 +2984,10 @@ lld_emulation() {
     printf '%s\n' "$emu"
 }
 
-# Runs $@ under env -i with what stage_verify sets up; it says why.  On
-# Windows PATH, TMP and SYSTEMROOT.  On Linux PATH, HOME and wine's
-# settings; the DLL overrides stop wine offering to install Mono and Gecko.
-clean_env() {
-    if test "$build_os" = windows; then
-        env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "$@"
-    else
-        env -i "${clean:-PATH=/usr/bin:/bin}" "HOME=$HOME" \
-            ${WINEPREFIX:+"WINEPREFIX=$WINEPREFIX"} ${wine_path:+"WINEPATH=$wine_path"} \
-            WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=' "$@"
-    fi
-}
-
-clean_run() {
-    run clean_env "$@"
-}
-
-# binfmt_misc runs a PE file only with its execute bit, which nothing
-# promises a file written under wine has.
-runnable() {
-    test "$build_os" = windows || chmod +x -- "$@"
-}
-
 # Runs ./$1.exe when $TARGET's programs run here, and dies unless it prints $2.
 expect() {
     local out
     test "$runs" = yes || return 0
-    runnable "./$1.exe"
     out=$(clean_run "./$1.exe") || die "$1.exe died"
     out=${out%"$CR"}
     test "$out" = "$2" || die "$1.exe printed '$out', expected '$2'"
@@ -2993,13 +3027,13 @@ stage_verify() {
     # Under wine the DLL search path is WINEPATH, ahead of the system
     # directories.  Z: is wine's drive for /.
     case $build_os$PATHSEP in
-        linux*) u=$PREFIX
+        windows';') u=$PREFIX
+             clean="PATH=$u/bin;C:/Windows/System32;C:/Windows" ;;
+        windows*) u=$(unixpath "$PREFIX")
+             clean="PATH=$u/bin:/c/Windows/System32:/c/Windows" ;;
+        *)   u=$PREFIX
              clean="PATH=$u/bin:/usr/bin:/bin"
              wine_path=Z:$(printf '%s' "$u/bin" | tr / '\\') ;;
-        *';') u=$PREFIX
-             clean="PATH=$u/bin;C:/Windows/System32;C:/Windows" ;;
-        *)   u=$(unixpath "$PREFIX")
-             clean="PATH=$u/bin:/c/Windows/System32:/c/Windows" ;;
     esac
     tmp="TMP=$(winpath "$t")"
 
@@ -3303,7 +3337,6 @@ IDL
              clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O2 $daz tf.cpp -o tf$daz.exe
              test "$runs" = yes || continue
              for x in f:winpthreads tf:libcxx; do
-                 runnable "./${x%%:*}$daz.exe"
                  out=$(clean_run "./${x%%:*}$daz.exe") || die "${x%%:*}$daz.exe died"
                  out=${out%"$CR"}
                  case "$daz,$out" in
@@ -3320,7 +3353,6 @@ IDL
      if test -n "$x86"; then
          clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O2 cw.cpp -o cw.exe
          if test "$runs" = yes; then
-             runnable ./cw.exe
              out=$(clean_run ./cw.exe) || die "cw.exe died"
              out=${out%"$CR"}
              test "$out" = 007f ||
@@ -3337,7 +3369,7 @@ IDL
              sed -n 's/.*"\([^"]*asan_dynamic-[^"/]*\.dll\.a\)".*/\1/p' | sed -n 1p)
          test -n "$lib" || die "no asan_dynamic import library on the $TARGET asan link line"
          # Under wine the path reads Z:\\home\\..., backslashes doubled by -###.
-         if test "$build_os" = linux; then
+         if test "$build_os" != windows; then
              lib=$(printf '%s\n' "$lib" | sed 's|^[Zz]:||; s|\\\\*|/|g')
          fi
          test -f "$lib" || die "missing $lib; run sanitizers"
@@ -3346,7 +3378,13 @@ IDL
              die "$PREFIX/bin/${lib%.a} does not resolve; run sanitizers"
          clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -g -fsanitize=address,undefined \
              t.cpp -o t-asan.exe
-         expect t-asan "ok 12 negative"
+         # Under wine, interception_win cannot decode the prologues of wine's
+         # own DLLs, and asan_win.cpp:263's CHECK of tsd_key_inited fails.
+         if test "$build_os" = windows; then
+             expect t-asan "ok 12 negative"
+         else
+             log "verify: t-asan.exe built, not run: ASan does not start under wine"
+         fi
      else
          log "verify: no asan; compiler-rt builds it for x86 only on Windows"
      fi
@@ -3354,7 +3392,6 @@ IDL
      clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O1 -fprofile-instr-generate -fcoverage-mapping \
          t.cpp -o t-cov.exe
      if test "$runs" = yes; then
-         runnable ./t-cov.exe
          clean_run LLVM_PROFILE_FILE=t.profraw ./t-cov.exe
          test -f t.profraw || die "no profile written"
      fi
@@ -3451,7 +3488,7 @@ check_prefix_backend() {
     if test "$prefix_runs" = yes; then
         mkdir -p -- "$topdir"
         : > "$f.c"
-        if ! "$PREFIX/bin/clang$HOST_EXE" --no-default-config --target="$1" \
+        if ! prefix_exec "$PREFIX/bin/clang$HOST_EXE" --no-default-config --target="$1" \
                 -S "$f.c" -o "$f.s" 2>/dev/null; then
             die "$PREFIX/bin/clang$HOST_EXE has no $be backend; add ${1%%-*} to --target and stage3 to the stages"
         fi
