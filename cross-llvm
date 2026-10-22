@@ -1649,7 +1649,11 @@ stage_libcxx() {
     #
     # -fno-math-errno: the MinGW driver defaults to -fmath-errno, and nothing
     # here reads errno after a libm call.
-    cflags="$lto_flag -D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic -fno-math-errno"
+    #
+    # $lto_flag goes in libc++'s and libc++abi's own flags, as in
+    # stage_openmp: in CMAKE_<LANG>_FLAGS, a reconfigure after hostrt would
+    # identify this machine's platform.
+    cflags="-D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic -fno-math-errno"
     cxxflags=$cflags
 
     # A POSIX thread starts with its creator's floating-point environment, a
@@ -1713,6 +1717,8 @@ PATCH
         -DCMAKE_ASM_FLAGS="$lto_flag" \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx" \
+        -DLIBCXX_ADDITIONAL_COMPILE_FLAGS="$lto_flag" \
+        -DLIBCXXABI_ADDITIONAL_COMPILE_FLAGS="$lto_flag" \
         -DLIBCXX_INSTALL_MODULES=ON \
         -DLIBCXX_INSTALL_MODULES_DIR="$sysroot/share/libc++/v1"
     argv_end
@@ -3227,9 +3233,8 @@ stage_verify() {
     if member_is_bitcode "$sysroot/lib/libunwind.a" Unwind-seh; then
         die "libunwind.a is bitcode; a catch under LTO will terminate"
     fi
-    for a in libc++.a libc++abi.a; do
-        check_archive_lto "$sysroot/lib/$a" exception libcxx -DCMAKE_CXX_FLAGS=
-    done
+    check_archive_lto "$sysroot/lib/libc++.a" exception libcxx -DLIBCXX_ADDITIONAL_COMPILE_FLAGS=
+    check_archive_lto "$sysroot/lib/libc++abi.a" exception libcxx -DLIBCXXABI_ADDITIONAL_COMPILE_FLAGS=
     if test -f "$sysroot/lib/libwinpthread.a"; then
         check_archive_lto "$sysroot/lib/libwinpthread.a" la-thread winpthreads CFLAGS=
     fi
