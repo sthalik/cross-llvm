@@ -2378,7 +2378,7 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs
+    local d ldflags record_extra msystem= z=zs build=
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -2425,12 +2425,16 @@ stage_python() {
     # and MSYS's uname says MINGW only under a MinGW MSYSTEM.  Anything
     # else gives MACHDEP msys_nt-..., not win32.  configure exports the
     # assignment before it asks.  From Linux it is a cross build, named
-    # after --host.  A Linux host is a native build.
+    # after --host, and configure stops on a --host without --build.  A
+    # Linux host is a native build.
     if test "$build_os" = windows; then
         msystem=MSYSTEM=MINGW64
+    elif test "$host_os" = mingw; then
+        build=$("$SH" "$PYTHON_SRC/config.guess") || die "python: config.guess failed"
     fi
     autoconf_stage python "$PYTHON_SRC" "$pyroot/bin/python3$HOST_EXE" \
         ${build_arch:+--build=$build_arch-w64-mingw32} \
+        ${build:+--build=$build} \
         $host_flag \
         $msystem \
         --prefix="$pyroot" \
