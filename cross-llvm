@@ -19,14 +19,19 @@
 # executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
 #
-# stage1 and the patches live in build/, shared by every prefix and target;
-# everything else goes under build/<prefix name>/<triple>.  tools, lcov and
-# stage3 install programs for --host into $PREFIX/bin, and libxml2 is linked
-# into stage3 alone; these four run once, for --host.  Every other stage runs
-# once per --target, in list order.  Stages run in --help's order, whatever
-# order they are named in.  The first --target is clang's default and owns
-# the unprefixed names: cc, ld, as, widl, bin/libomp.dll.  --help-targets
-# lists the arches.
+# lldb gets Python when lldb is in --llvm-projects and --with-python is on.
+# swig and buildpython are programs for this machine that stage3's build
+# runs; pydeps builds CPython's module dependencies as static archives, and
+# python installs CPython with a shared libpython into $PREFIX/python.
+#
+# stage1, swig, buildpython and the patches live in build/, shared by every
+# prefix and target; everything else goes under build/<prefix name>/<triple>.
+# tools, python, lcov and stage3 install programs for --host into $PREFIX,
+# and libxml2 and pydeps are linked into stage3 and python alone; these six
+# run once, for --host.  Every other stage runs once per --target, in list
+# order.  Stages run in --help's order, whatever order they are named in.
+# The first --target is clang's default and owns the unprefixed names: cc,
+# ld, as, widl, bin/libomp.dll.  --help-targets lists the arches.
 #
 # Usage: ./cross-llvm [option...] [stage...]   (--help lists the options)
 # Env:   CC and CXX name the bootstrap compiler, clang or gcc; every option
@@ -221,16 +226,19 @@ esac
 cd -- "$(dirname -- "$(realpath "$self_path")")"
 basedir=$PWD
 
-stages="stage1 headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 lcov stage3 links config verify"
+stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 pydeps python lcov stage3 links config verify"
 
 # One list drives the getopt spec, the parse and --help: TARGET is --target,
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
 OPTS="TARGET HOST LLVM_VERSION LLVM_COMMIT PREFIX LLVM_PROJECTS
-MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT
-LTO JOBS LINK_JOBS LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC"
+MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT SWIG_COMMIT
+LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT SQLITE_COMMIT OPENSSL_COMMIT
+BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS
+LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC SWIG_SRC LIBFFI_SRC
+ZLIB_SRC XZ_SRC SQLITE_SRC OPENSSL_SRC BZIP2_SRC"
 FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
-BOOLS="WITH_LIBXML2"
+BOOLS="WITH_LIBXML2 WITH_PYTHON"
 
 optname() { printf '%s' "$1" | tr 'A-Z_' 'a-z-'; }
 varname() { printf '%s' "${1#--}" | tr 'a-z-' 'A-Z_'; }
@@ -353,10 +361,22 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${MINGW_COMMIT:=master}"
 : "${LIBXML2_COMMIT:=master}"
 : "${LCOV_COMMIT:=v2.5}"
+# msys2's fork carries the MinGW port; its mingw-v3.14.9 branch was created
+# without the port's commits.
+: "${PYTHON_COMMIT:=mingw-v3.14.8}"
+: "${SWIG_COMMIT:=v4.5.1}"
+: "${LIBFFI_COMMIT:=v3.5.2}"
+: "${ZLIB_COMMIT:=v1.3.2}"
+: "${XZ_COMMIT:=v5.8.4}"
+: "${SQLITE_COMMIT:=version-3.54.1}"
+# The LTS branch, which CPython's docs recommend.
+: "${OPENSSL_COMMIT:=openssl-3.5.9}"
+: "${BZIP2_COMMIT:=bzip2-1.0.8}"
 : "${DEFAULT_MSVCRT:=ucrt}"
 : "${DEFAULT_WIN32_WINNT:=0x0A00}"
 : "${LTO:=ON}"
 : "${WITH_LIBXML2:=1}"
+: "${WITH_PYTHON:=1}"
 : "${JOBS:=$(nproc 2>/dev/null || echo 4)}"
 # One lld can outweigh a whole compile: each of stage3's 149 tools statically
 # links all of LLVM.  This only sets a ninja JOB_POOL_LINK, so it changes no
@@ -369,6 +389,14 @@ case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 : "${MINGW_SRC:=$basedir/mingw-w64}"
 : "${LIBXML2_SRC:=$basedir/libxml2}"
 : "${LCOV_SRC:=$basedir/lcov}"
+: "${PYTHON_SRC:=$basedir/cpython-mingw}"
+: "${SWIG_SRC:=$basedir/swig}"
+: "${LIBFFI_SRC:=$basedir/libffi}"
+: "${ZLIB_SRC:=$basedir/zlib}"
+: "${XZ_SRC:=$basedir/xz}"
+: "${SQLITE_SRC:=$basedir/sqlite}"
+: "${OPENSSL_SRC:=$basedir/openssl}"
+: "${BZIP2_SRC:=$basedir/bzip2}"
 
 # A trailing literal VERSION becomes the version number, so an explicit
 # --prefix or --llvm-src still tracks --llvm-version. A trailing slash opts out.
@@ -549,6 +577,10 @@ stage3_backends=$(backends_of "$targets")
 # rebuilding it whenever two runs list different arches.
 stage1_backends=$(backends_of all)
 xml2root=$pdir/$host_triple/libxml2-prefix
+pydeps=$pdir/$host_triple/pydeps-prefix
+swigroot=$topdir/swig-prefix
+buildpy=$topdir/buildpython-prefix
+pyroot=$PREFIX/python
 
 # A prefix holds one host's programs.  Building another host's into it would
 # leave a mix, and replacing a live toolchain should take a new --prefix.
@@ -937,14 +969,20 @@ cmake_stage() {
 # shows up as exit 0xb00 (SIGSEGV << 8).  Recoverable:
 # the .done witness means a re-run resumes here.  If it
 # recurs, run msys64's rebaseall.
+#
+# A caller's locals change the steps, for OpenSSL's perl Configure:
+# configure_with replaces $SH, configure_script configure, make_targets the
+# default goal and install_targets install.  record_extra joins the record,
+# for inputs configure never sees change.
 autoconf_stage() {
     local name=$1 src=$2 witness=$3
     shift 3
-    local b=$builddir/$name saved=$builddir/.args-$name rev
+    local b=$builddir/$name saved=$builddir/.args-$name rev \
+        sh=${configure_with:-$SH} script=${configure_script:-configure}
 
     mkdir -p -- "$builddir"
     rev=$(git -C "$src" rev-parse HEAD 2>/dev/null) || rev=no-git
-    printf '%s\n' "$rev" "$@" > "$saved.new"
+    printf '%s\n' "$rev" "$@" ${record_extra:+"$record_extra"} > "$saved.new"
     git -C "$src" diff --no-ext-diff HEAD -- . >> "$saved.new" 2>/dev/null || :
     if test -d "$b" && ! cmp -s "$saved.new" "$saved"; then
         if test -n "${KEEP:-}"; then
@@ -965,31 +1003,62 @@ autoconf_stage() {
     mkdir -p -- "$b"
     (cd -- "$b"
      # unixpath: a drive colon in $srcdir splits autoconf's aux-dir search.
-     run "$SH" "$(unixpath "$src")/configure" "$@")
+     run "$sh" "$(unixpath "$src")/$script" "$@")
     # Saved once configure has accepted it, as cmake_stage does, so a failed
     # make resumes in place.
     mv -f -- "$saved.new" "$saved"
     (cd -- "$b"
-     run "$MAKE" -j"$JOBS"
-     run "$MAKE" install)
+     run "$MAKE" -j"$JOBS" ${make_targets:-}
+     run "$MAKE" ${install_targets:-install})
     touch -- "$b/.done"
 }
 
+# Regenerates configure in git tree $1 with the command $2... (default
+# autoreconf -vfi), once per commit: a run that touched configure every time
+# would make CPython's Makefile re-run it and rebuild everything.  The state
+# also holds configure's hash, because cpython-mingw tracks upstream's
+# configure, which knows nothing of MinGW, and a SYNC of the same commit
+# restores it.  It is kept inside .git, out of the tree's diff that
+# autoconf_stage records.
+autoreconf_once() {
+    local src=$1 f state
+    shift
+    test $# -gt 0 || set -- autoreconf -vfi
+    f=$(git -C "$src" rev-parse --absolute-git-dir)/cross-llvm-autoreconf
+    state=$(autoreconf_state "$src")
+    test "$state" != "$(cat -- "$f" 2>/dev/null)" || return 0
+    (cd -- "$src" && run "$@")
+    autoreconf_state "$src" > "$f"
+}
+
+autoreconf_state() {
+    printf '%s %s\n' "$(git -C "$1" rev-parse HEAD)" \
+        "$(git hash-object -- "$1/configure" 2>/dev/null)"
+}
+
 ##### stages #################################################################
+
+# CC and CXX as paths, and bootstrap_clang set when they are clang.
+resolve_bootstrap() {
+    test -z "${bootstrap_resolved:-}" || return 0
+    need "$bootstrap_cc" "$bootstrap_cxx"
+    bootstrap_cc=$(compiler_path "$bootstrap_cc")
+    bootstrap_cxx=$(compiler_path "$bootstrap_cxx")
+    # __clang__ is the exact predicate for preset_bootstrap_link's flags. A
+    # --version grep misses clang-derived compilers whose banner names their
+    # own vendor.
+    if printf '#ifndef __clang__\n#error no\n#endif\n' |
+            "$bootstrap_cc" -E -x c - >/dev/null 2>&1; then
+        bootstrap_clang=1
+    fi
+    bootstrap_resolved=1
+}
 
 stage_stage1() {
     # Shared by every target, so its build and argument record are too.
     local builddir=$topdir
     log "stage1: native clang+lld, statically linked, no LTO"
-    need "$bootstrap_cc" "$bootstrap_cxx"
-    bootstrap_cc=$(compiler_path "$bootstrap_cc")
-    bootstrap_cxx=$(compiler_path "$bootstrap_cxx")
-    # __clang__ is the exact predicate for the flags below. A --version grep
-    # misses clang-derived compilers whose banner names their own vendor.
-    if printf '#ifndef __clang__\n#error no\n#endif\n' |
-            "$bootstrap_cc" -E -x c - >/dev/null 2>&1; then
-        bootstrap_clang=1
-    fi
+    resolve_bootstrap
     log "stage1: bootstrap $bootstrap_cc${bootstrap_clang:+ (clang)}"
     checkout "$LLVM_SRC" https://github.com/llvm/llvm-project "$LLVM_COMMIT"
     resolve_resource_dirs
@@ -1490,6 +1559,14 @@ stage_openmp() {
 
 # Every LLDB_ENABLE_* defaults to Auto, so a build that can see /clang64 links
 # liblldb against its DLLs and the prefix stops being relocatable.
+#
+# Python's values come from python_values.  Python3_EXECUTABLE is the build
+# Python because LLVM's own find_package(Python3) takes the version from it,
+# and lldb names the DLL it loads after that version (lldb/CMakeLists.txt).
+# The three LLDB_PYTHON_* paths would otherwise be asked of that same
+# interpreter, which describes this machine's install, not the host's.
+# LLDB_PYTHON_HOME is relative to liblldb's directory, so the prefix stays
+# movable.
 preset_lldb() {
     case ";$LLVM_PROJECTS;" in *";lldb;"*) ;; *) return 0 ;; esac
     if test "$WITH_LIBXML2" = 1; then
@@ -1497,8 +1574,22 @@ preset_lldb() {
     else
         printf '%s\n' -DLLDB_ENABLE_LIBXML2=OFF
     fi
+    if python_enabled; then
+        printf '%s\n' \
+            -DLLDB_ENABLE_PYTHON=ON \
+            -DLLDB_EMBED_PYTHON_HOME=ON \
+            -DLLDB_PYTHON_HOME=../python \
+            -DLLDB_PYTHON_RELATIVE_PATH="python/lib/python$py_xy/site-packages" \
+            -DLLDB_PYTHON_EXE_RELATIVE_PATH="bin/python3$EXE" \
+            -DLLDB_PYTHON_EXT_SUFFIX="$py_ext_suffix" \
+            -DPython3_EXECUTABLE="$buildpy/bin/python3$EXE" \
+            -DPython3_INCLUDE_DIRS="$pyroot/include/python$py_xy" \
+            -DPython3_LIBRARIES="$pyroot/lib/libpython$py_xy.dll.a" \
+            -DSWIG_EXECUTABLE="$swigroot/bin/swig$EXE"
+    else
+        printf '%s\n' -DLLDB_ENABLE_PYTHON=OFF
+    fi
     printf '%s\n' \
-        -DLLDB_ENABLE_PYTHON=OFF \
         -DLLDB_ENABLE_LUA=OFF \
         -DLLDB_ENABLE_LIBEDIT=OFF \
         -DLLDB_ENABLE_CURSES=OFF \
@@ -1538,6 +1629,409 @@ stage_libxml2() {
         -DLIBXML2_WITH_TESTS=OFF
     argv_end
     cmake_stage libxml2 "$LIBXML2_SRC" "$@"
+}
+
+# lldb's Python, off without lldb, which is all it would feed.
+python_enabled() {
+    test "$WITH_PYTHON" = 1 || return 1
+    case ";$LLVM_PROJECTS;" in
+        *";lldb;"*) return 0 ;;
+    esac
+    return 1
+}
+
+# True, after a log line, when Python stage $1 has nothing to do.
+python_skipped() {
+    if python_enabled; then
+        return 1
+    fi
+    if test "$WITH_PYTHON" = 1; then
+        log "$1: skipped, lldb is not in LLVM_PROJECTS"
+    else
+        log "$1: skipped, WITH_PYTHON=$WITH_PYTHON"
+    fi
+}
+
+# --build and --host for a program that runs here.  Under MSYS config.guess
+# says x86_64-pc-msys, whose programs link msys-2.0.dll.
+build_host_args() {
+    if test -n "$build_arch"; then
+        printf '%s\n' "--build=$build_arch-w64-mingw32 --host=$build_arch-w64-mingw32"
+    fi
+}
+
+# preset_bootstrap_link's link flags as one string, for autoconf.
+bootstrap_ldflags() {
+    if test -n "$bootstrap_clang"; then
+        printf '%s\n' "$STATIC_LDFLAGS"
+    else
+        printf '%s\n' -static
+    fi
+}
+
+# SWIG generates lldb's bindings during stage3, so it is a program for this
+# machine, linked like stage1.  swig.exe bakes in its Lib directory, hence
+# the DOS-style prefix.
+stage_swig() {
+    local builddir=$topdir
+    python_skipped swig && return 0
+    log "swig: for this machine, statically linked"
+    test -x "$stage1/bin/llvm-readobj$EXE" ||
+        die "stage1 is not built; swig is checked with its llvm-readobj"
+    need autoreconf bison
+    resolve_bootstrap
+    checkout "$SWIG_SRC" https://github.com/swig/swig "$SWIG_COMMIT"
+    autoreconf_once "$SWIG_SRC" "$SH" ./autogen.sh
+    autoconf_stage swig "$SWIG_SRC" "$swigroot/bin/swig$EXE" \
+        $(build_host_args) \
+        --prefix="$(winpath "$swigroot")" \
+        --without-pcre \
+        --without-alllang \
+        --disable-ccache \
+        CC="$bootstrap_cc" \
+        CXX="$bootstrap_cxx" \
+        CFLAGS=-O2 \
+        CXXFLAGS="-O2${bootstrap_clang:+ -stdlib=libc++}" \
+        LDFLAGS="$(bootstrap_ldflags)"
+    check_imports "$swigroot/bin/swig$EXE" "" "$swigroot/bin/swig$EXE"
+}
+
+# Removes the extension modules in CPython install $2 that build directory
+# $1 no longer builds.  make install never does, and a module turned n/a
+# would stay behind to fail the import checks.
+prune_dynload() {
+    local built f
+    built=$1/$(tr -d '\r\n' < "$1/pybuilddir.txt")
+    test -d "$built" || die "$built is missing; CPython's build in $1 is incomplete"
+    for f in "$2"/lib/python3.*/lib-dynload/*.pyd; do
+        test -f "$f" || continue
+        test -e "$built/${f##*/}" || run rm -f -- "$f"
+    done
+}
+
+# Dies unless every program, DLL and extension module of the CPython
+# install $1 imports only system DLLs and the install's own.
+check_python_imports() {
+    local root=$1 f own=
+    set --
+    for f in "$root"/bin/*.exe "$root"/bin/*.dll \
+             "$root"/lib/python3.*/lib-dynload/*.pyd; do
+        test -f "$f" || continue
+        set -- "$@" "$f"
+        case $f in *.dll) own="$own ${f##*/}" ;; esac
+    done
+    test $# -gt 0 || die "no programs in $root/bin"
+    check_imports "$root" "$own" "$@"
+}
+
+# CPython for this machine.  The host's configure needs it whatever the
+# host ("the version of the build Python must match"), and stage3 runs
+# LLVM's and lldb's build scripts under it.  The bootstrap compiler sees its
+# own libraries, so msys2's clang64 would link zlib1.dll, libffi-8.dll and
+# the like into modules no build script uses; those modules are n/a.
+stage_buildpython() {
+    local builddir=$topdir windres
+    python_skipped buildpython && return 0
+    log "buildpython: CPython for this machine"
+    test -x "$stage1/bin/llvm-readobj$EXE" ||
+        die "stage1 is not built; the build Python is checked with its llvm-readobj"
+    need autoreconf
+    resolve_bootstrap
+    checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
+    autoreconf_once "$PYTHON_SRC"
+    # The bootstrap's own windres where it has one.  stage1's llvm-windres
+    # preprocesses with stage1's clang, which has no sysroot for this
+    # machine before the stage2 stages.
+    set --
+    windres=${bootstrap_cc%/*}/windres$EXE
+    if test -x "$windres"; then
+        set -- WINDRES="$windres"
+    fi
+    # configure resolves the prefix with cd (ABS_PATH_HOST).
+    mkdir -p -- "$buildpy"
+    # ac_cv_header_zlib_h: binascii links zlib whenever configure finds it.
+    # _wmi is C++, which the bootstrap links against its own libc++.dll.
+    # MSYSTEM: see stage_python.
+    autoconf_stage buildpython "$PYTHON_SRC" "$buildpy/bin/python3$EXE" \
+        $(build_host_args) \
+        MSYSTEM=MINGW64 \
+        --prefix="$(winpath "$buildpy")" \
+        --enable-shared \
+        --with-ensurepip=no \
+        --disable-test-modules \
+        --with-pkg-config=no \
+        --without-system-libmpdec \
+        --without-readline \
+        py_cv_module__bz2=n/a \
+        py_cv_module__ctypes=n/a \
+        py_cv_module__curses=n/a \
+        py_cv_module__curses_panel=n/a \
+        py_cv_module__dbm=n/a \
+        py_cv_module__gdbm=n/a \
+        py_cv_module__hashlib=n/a \
+        py_cv_module__lzma=n/a \
+        py_cv_module__sqlite3=n/a \
+        py_cv_module__ssl=n/a \
+        py_cv_module__tkinter=n/a \
+        py_cv_module__uuid=n/a \
+        py_cv_module__wmi=n/a \
+        py_cv_module__zstd=n/a \
+        py_cv_module_zlib=n/a \
+        ac_cv_header_zlib_h=no \
+        CC="$bootstrap_cc" \
+        CXX="$bootstrap_cxx" \
+        AR=llvm-ar RANLIB=llvm-ranlib \
+        "$@"
+    prune_dynload "$builddir/buildpython" "$buildpy"
+    check_python_imports "$buildpy"
+}
+
+# CPython's module dependencies for the host, static: ctypes, zlib, bz2,
+# lzma, sqlite3, and ssl and hashlib.
+stage_pydeps() {
+    python_skipped pydeps && return 0
+    log "pydeps: CPython's module dependencies for $TARGET, static"
+    test -x "$stage1/bin/clang$EXE" ||
+        die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
+    pydeps_libffi
+    pydeps_zlib
+    pydeps_bzip2
+    pydeps_xz
+    pydeps_sqlite
+    pydeps_openssl
+}
+
+# --disable-multi-os-directory keeps the archive in lib/ rather than
+# lib/../lib64.
+pydeps_libffi() {
+    need autoreconf
+    checkout "$LIBFFI_SRC" https://github.com/libffi/libffi "$LIBFFI_COMMIT"
+    autoreconf_once "$LIBFFI_SRC"
+    autoconf_stage libffi "$LIBFFI_SRC" "$pydeps/lib/libffi.a" \
+        --host="$TARGET" \
+        --prefix="$(winpath "$pydeps")" \
+        --enable-static --disable-shared \
+        --disable-docs \
+        --disable-multi-os-directory \
+        --enable-silent-rules \
+        --disable-dependency-tracking \
+        CFLAGS=-O2 \
+        CC="clang --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib NM=llvm-nm DLLTOOL=llvm-dlltool \
+        OBJDUMP=llvm-objdump
+}
+
+pydeps_zlib() {
+    checkout "$ZLIB_SRC" https://github.com/madler/zlib "$ZLIB_COMMIT"
+    argv_begin
+    set -- $(preset_target_compiler) \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$pydeps" \
+        -DCMAKE_C_COMPILER_WORKS=TRUE \
+        -DZLIB_BUILD_SHARED=OFF \
+        -DZLIB_BUILD_STATIC=ON \
+        -DZLIB_BUILD_TESTING=OFF
+    argv_end
+    cmake_stage zlib "$ZLIB_SRC" "$@"
+}
+
+# bzip2 1.0.8 has only a Makefile hardwired to gcc and a Unix install, so
+# its seven library sources are compiled here.
+pydeps_bzip2() {
+    local b=$builddir/bzip2 f
+    need install
+    checkout "$BZIP2_SRC" https://sourceware.org/git/bzip2.git "$BZIP2_COMMIT"
+    rm -rf -- "$b"
+    mkdir -p -- "$b" "$pydeps/lib" "$pydeps/include"
+    for f in blocksort huffman crctable randtable compress decompress bzlib; do
+        run clang --target="$TARGET" -O2 -D_FILE_OFFSET_BITS=64 \
+            -c "$BZIP2_SRC/$f.c" -o "$b/$f.o"
+    done
+    run llvm-ar rcs "$b/libbz2.a" "$b"/*.o
+    # Unchanged files keep their mtimes.
+    cmp -s -- "$b/libbz2.a" "$pydeps/lib/libbz2.a" ||
+        install_new 644 "$b/libbz2.a" "$pydeps/lib/libbz2.a"
+    cmp -s -- "$BZIP2_SRC/bzlib.h" "$pydeps/include/bzlib.h" ||
+        install_new 644 "$BZIP2_SRC/bzlib.h" "$pydeps/include/bzlib.h"
+}
+
+# On MinGW xz adds windres's --use-temp-file to CMAKE_RC_FLAGS, which
+# CMake's llvm-rc route hands to clang.  With the tools and tests off, a
+# static build compiles no .rc at all.
+pydeps_xz() {
+    checkout "$XZ_SRC" https://github.com/tukaani-project/xz "$XZ_COMMIT"
+    argv_begin
+    set -- $(preset_target_compiler) \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$pydeps" \
+        -DCMAKE_C_COMPILER_WORKS=TRUE \
+        -DBUILD_TESTING=OFF \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DXZ_NLS=OFF \
+        -DXZ_DOC=OFF \
+        -DXZ_TOOL_XZ=OFF \
+        -DXZ_TOOL_XZDEC=OFF \
+        -DXZ_TOOL_LZMADEC=OFF \
+        -DXZ_TOOL_LZMAINFO=OFF
+    argv_end
+    cmake_stage xz "$XZ_SRC" "$@"
+}
+
+# The canonical tree builds without Tcl: autosetup compiles a jimsh with
+# CC_FOR_BUILD and runs the code generators under it.  CC_FOR_BUILD goes in
+# the environment too, because the configure wrapper builds that jimsh before
+# autosetup reads its arguments.
+#
+# The library alone.  The default goal also links the sqlite3 shell, which
+# wants zlib and Unix link flags.  Some of configure's probes run under
+# CC_FOR_BUILD, so it can find a zlib that the target compiler lacks.
+pydeps_sqlite() {
+    local make_targets=lib install_targets='install-lib install-headers'
+    resolve_bootstrap
+    checkout "$SQLITE_SRC" https://github.com/sqlite/sqlite "$SQLITE_COMMIT"
+    (CC_FOR_BUILD=$bootstrap_cc
+     export CC_FOR_BUILD
+     autoconf_stage sqlite "$SQLITE_SRC" "$pydeps/lib/libsqlite3.a" \
+         --host="$TARGET" \
+         --prefix="$(winpath "$pydeps")" \
+         --disable-shared \
+         --disable-tcl \
+         --disable-readline \
+         CC="clang --target=$TARGET" \
+         CC_FOR_BUILD="$bootstrap_cc" \
+         AR=llvm-ar)
+}
+
+# Configure is perl.  OpenSSL names its MinGW targets by arch, and a host
+# without one gets CPython without ssl.  --libdir: mingw64 installs into
+# lib64 otherwise.
+pydeps_openssl() {
+    local t configure_with=perl configure_script=Configure \
+        make_targets=build_libs install_targets=install_dev
+    need perl
+    checkout "$OPENSSL_SRC" https://github.com/openssl/openssl "$OPENSSL_COMMIT"
+    case ${TARGET%%-*} in
+        x86_64) t=mingw64 ;;
+        i686) t=mingw ;;
+        aarch64) t=mingwarm64 ;;
+        *) t= ;;
+    esac
+    if test -z "$t" ||
+            ! grep -q "^ *\"$t\" *=>" "$OPENSSL_SRC/Configurations/10-main.conf"; then
+        log "pydeps: OpenSSL at $OPENSSL_COMMIT has no MinGW target for ${TARGET%%-*}"
+        return 0
+    fi
+    autoconf_stage openssl "$OPENSSL_SRC" "$pydeps/lib/libcrypto.a" \
+        "$t" \
+        --prefix="$(winpath "$pydeps")" \
+        --libdir=lib \
+        no-shared no-docs no-tests \
+        CC="clang --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib
+}
+
+# CPython for the host, into $PREFIX/python.  Every dependency's flags are
+# given: pkg-config would hand configure the .pc files' DLL linkage, and its
+# fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
+# in the argument record, since configure never sees them change.
+stage_python() {
+    local d ldflags record_extra
+    python_skipped python && return 0
+    log "python: CPython for $TARGET into $pyroot"
+    test -x "$stage1/bin/clang$EXE" ||
+        die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
+    test -e "$buildpy/bin/python3$EXE" || die "no build Python in $buildpy; run buildpython"
+    test -f "$pydeps/lib/libffi.a" || die "no libffi in $pydeps; run pydeps"
+    need autoreconf
+    checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
+    autoreconf_once "$PYTHON_SRC"
+    d=$(winpath "$pydeps")
+    # A static libcrypto needs its Windows libraries on every link that
+    # pulls it in.  They go in LDFLAGS: module links omit LIBS, and _hashlib
+    # links -lcrypto alone.  LDFLAGS comes first on the line, which lld
+    # allows, since it resolves archives in any order.
+    ldflags=-s
+    if test -f "$pydeps/lib/libssl.a"; then
+        ldflags="$ldflags $(sed -n 's/^Libs\.private: *//p' "$pydeps/lib/pkgconfig/libcrypto.pc" | tr -d '\r')"
+        set -- --with-openssl="$d"
+    else
+        log "python: no OpenSSL for $TARGET, so no ssl module"
+        set -- py_cv_module__ssl=n/a py_cv_module__hashlib=n/a
+    fi
+    record_extra=$(cat -- "$pydeps"/lib/*.a | cksum)
+    mkdir -p -- "$pyroot" "$PREFIX/bin"
+    # --with-build-python even when the host is this machine: one code path
+    # for every host.  -s because CPython compiles with -g.
+    #
+    # When build is host, configure names the platform after uname -s,
+    # and MSYS's uname says MINGW only under a MinGW MSYSTEM.  Anything
+    # else gives MACHDEP msys_nt-..., not win32.  configure exports the
+    # assignment before it asks.
+    autoconf_stage python "$PYTHON_SRC" "$pyroot/bin/python3$EXE" \
+        ${build_arch:+--build=$build_arch-w64-mingw32} \
+        --host="$TARGET" \
+        MSYSTEM=MINGW64 \
+        --prefix="$pyroot" \
+        --enable-shared \
+        --with-build-python="$(winpath "$buildpy/bin/python3$EXE")" \
+        --with-ensurepip=no \
+        --disable-test-modules \
+        --with-pkg-config=no \
+        --without-system-libmpdec \
+        --without-readline \
+        LIBFFI_CFLAGS="-I$d/include" LIBFFI_LIBS="-L$d/lib -lffi" \
+        ZLIB_CFLAGS="-I$d/include" ZLIB_LIBS="-L$d/lib -lzs" \
+        BZIP2_CFLAGS="-I$d/include" BZIP2_LIBS="-L$d/lib -lbz2" \
+        LIBLZMA_CFLAGS="-I$d/include -DLZMA_API_STATIC" LIBLZMA_LIBS="-L$d/lib -llzma" \
+        LIBSQLITE3_CFLAGS="-I$d/include" LIBSQLITE3_LIBS="-L$d/lib -lsqlite3" \
+        LDFLAGS="$ldflags" \
+        CC="clang --target=$TARGET" \
+        CXX="clang++ --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib WINDRES="$rc" \
+        "$@"
+    prune_dynload "$builddir/python" "$pyroot"
+    check_python_imports "$pyroot"
+
+    # liblldb loads libpython by name, and Windows looks beside lldb.exe.
+    python_values
+    bin_link "libpython$py_xy.dll" "../python/bin/libpython$py_xy.dll"
+    if test -f "$pyroot/bin/libpython3.dll"; then
+        bin_link libpython3.dll ../python/bin/libpython3.dll
+    fi
+}
+
+# py_xy (3.14) and py_ext_suffix, from the host's CPython in $pyroot.
+python_values() {
+    local f n=0
+    for f in "$pyroot"/lib/python3.*/_sysconfigdata*.py; do
+        test -f "$f" || continue
+        n=$((n + 1))
+        py_sysconfig=$f
+    done
+    test $n -gt 0 || die "no CPython in $pyroot; run python"
+    test $n -eq 1 || die "$n _sysconfigdata files under $pyroot/lib; one CPython version per prefix"
+    py_xy=${py_sysconfig%/*}
+    py_xy=${py_xy##*/python}
+    py_ext_suffix=$(sed -n "s/.*'EXT_SUFFIX': '\([^']*\)'.*/\1/p" "$py_sysconfig")
+    test -n "$py_ext_suffix" || die "no EXT_SUFFIX in $py_sysconfig"
+    for f in "$pyroot/include/python$py_xy/Python.h" \
+             "$pyroot/lib/libpython$py_xy.dll.a" \
+             "$pyroot/bin/libpython$py_xy.dll"; do
+        test -f "$f" || die "no $f; run python"
+    done
+}
+
+# python_values, and the rest of what preset_lldb names: swig, and a build
+# Python of the host's version, which LLVM's find_package(Python3) reports
+# to lldb.
+python_stage3_values() {
+    local v
+    python_values
+    test -x "$swigroot/bin/swig$EXE" || die "no swig in $swigroot; run swig"
+    v=$("$buildpy/bin/python3$EXE" -c 'import sys; print("%d.%d" % sys.version_info[:2])') ||
+        die "the build Python in $buildpy does not run; run buildpython"
+    v=${v%"$CR"}
+    test "$v" = "$py_xy" || die "the build Python is $v, the host's $py_xy; run buildpython"
 }
 
 # lcov is pure perl; it reads llvm-cov's lcov-format export.  Upstream's own
@@ -1637,6 +2131,9 @@ stage_stage3() {
             native="$native;$f"
         done
     fi
+    if python_enabled; then
+        python_stage3_values
+    fi
     # No DEFAULT_SYSROOT: findClangRelativeSysroot (MinGW.cpp:475) probes
     # <clang-bin>/../<arch>-w64-mingw32, which is where stage2 installed.
     # Baking the path in would only make the prefix unmovable.
@@ -1676,11 +2173,12 @@ stage_stage3() {
 ##### verification ###########################################################
 
 # Anything importing a DLL outside this set is not self-contained. WINHTTP is
-# expected: the debuginfod-capable tools link it.
+# expected: the debuginfod-capable tools link it.  PROPSYS: CPython's _wmi.
 SYSTEM_DLLS="kernel32.dll ntdll.dll advapi32.dll user32.dll ole32.dll
 oleaut32.dll shell32.dll version.dll ws2_32.dll dbghelp.dll psapi.dll
 iphlpapi.dll crypt32.dll secur32.dll bcrypt.dll rpcrt4.dll gdi32.dll
-comdlg32.dll winmm.dll imm32.dll setupapi.dll msvcrt.dll winhttp.dll"
+comdlg32.dll winmm.dll imm32.dll setupapi.dll msvcrt.dll winhttp.dll
+propsys.dll"
 
 # Inspection goes through stage1's tools, which run here even when the
 # prefix's do not.  Each helper dies itself; 'f || die' would turn set -e off
@@ -1727,25 +2225,33 @@ check_machine() {
 $bad"
 }
 
-# Every program in $PREFIX/bin imports only system DLLs and its neighbours,
-# and every real one runs on the host.
+# Every program in $PREFIX/bin and every module of $PREFIX/python imports
+# only system DLLs and DLLs among them, and every real one runs on the host.
+# lldb's _lldb module is a copy of liblldb.dll, so it imports what lldb.exe
+# does.
 scan_prefix_bin() {
     local f own=
     set --
-    for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll; do
+    for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll \
+             "$pyroot"/bin/*.exe "$pyroot"/bin/*.dll \
+             "$pyroot"/lib/python3.*/lib-dynload/*.pyd \
+             "$pyroot"/lib/python3.*/site-packages/lldb/native/*.pyd; do
         test -f "$f" || continue
         set -- "$@" "$f"
         case $f in *.dll) own="$own ${f##*/}" ;; esac
     done
     test $# -gt 0 || die "no programs in $PREFIX/bin"
-    check_imports "$PREFIX/bin" "$own" "$@"
+    check_imports "$PREFIX/bin and $pyroot" "$own" "$@"
     set --
-    for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll; do
+    for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll \
+             "$pyroot"/bin/*.exe "$pyroot"/bin/*.dll \
+             "$pyroot"/lib/python3.*/lib-dynload/*.pyd \
+             "$pyroot"/lib/python3.*/site-packages/lldb/native/*.pyd; do
         if test -f "$f" && test ! -L "$f"; then
             set -- "$@" "$f"
         fi
     done
-    check_machine "$host_machine" "$PREFIX/bin" "$@"
+    check_machine "$host_machine" "$PREFIX/bin and $pyroot" "$@"
     printf '*\n' > "$PREFIX/.rsync-exclude.new.$$"
     mv -f -- "$PREFIX/.rsync-exclude.new.$$" "$PREFIX/.rsync-exclude"
 }
@@ -1873,6 +2379,7 @@ stage_verify() {
         log "verify: $PREFIX/bin runs on $host_arch, not here; the remaining checks need a $host_arch machine"
         return 0
     fi
+    verify_python
     test -e "$PREFIX/bin/$TARGET-clang++$EXE" ||
         die "no $TARGET-clang++ in $PREFIX/bin; run links"
     # 2, no answer, runs them: what verify did before the probe existed.
@@ -2181,6 +2688,39 @@ IDL
      log "verify: machine and imports of the test programs"
      check_machine "$t_machine" "$TARGET test programs" *.exe
      check_imports "$TARGET test programs" "$bin_dlls" *.exe)
+}
+
+# Once per run, from stage_verify, whose clean_run setup it uses.  Under
+# env -i lldb finds its Python through LLDB_PYTHON_HOME alone, and sys.prefix
+# shows which install that was.  The imports cover every module pydeps built
+# a dependency for.  The host's own python3 then loads lldb's _lldb module.
+verify_python() {
+    local mods=os,sys,ctypes,zlib,bz2,lzma,sqlite3 want out
+    test -z "${python_verified:-}" || return 0
+    python_verified=1
+    python_enabled || return 0
+    log "verify: lldb's Python"
+    test -e "$PREFIX/bin/lldb$EXE" || die "no lldb in $PREFIX/bin; run stage3"
+    python_values
+    if test -f "$pyroot/lib/python$py_xy/lib-dynload/_ssl$py_ext_suffix"; then
+        mods=$mods,ssl,hashlib
+    fi
+    want="(${py_xy%%.*}, ${py_xy#*.}) True"
+    out=$(clean_run "$u/bin/lldb$EXE" -b -o \
+        "script import $mods; print(sys.version_info[:2], os.path.samefile(sys.prefix, r'$pyroot'))") ||
+        die "lldb cannot run Python:
+$out"
+    case $out in
+        *"$want"*) ;;
+        *) die "lldb's Python printed no '$want':
+$out" ;;
+    esac
+    out=$(clean_run "$u/python/bin/python3$EXE" -c \
+        'import lldb; print(lldb.SBDebugger.Create().IsValid())') ||
+        die "$pyroot/bin/python3 cannot import lldb:
+$out"
+    out=${out%"$CR"}
+    test "$out" = True || die "lldb.SBDebugger.Create() from $pyroot/bin/python3 printed '$out'"
 }
 
 # One link $1 in $3 (default $PREFIX/bin) to $2, named relative to it so the
@@ -2561,7 +3101,7 @@ EOF
 
 # Requested stages run in $stages order, each once: stage1 once, the host
 # stages once for --host, every other stage once per --target, in list order.
-HOST_STAGES="tools libxml2 lcov stage3"
+HOST_STAGES="tools libxml2 pydeps python lcov stage3"
 stages_given=
 if test $# -gt 0; then
     stages_given=1
@@ -2608,10 +3148,10 @@ if requested stage3; then
 fi
 for s in $requested; do
     case $s in
-        tools|libxml2|stage3) host_stages_requested=1 ;;
+        tools|libxml2|pydeps|python|stage3) host_stages_requested=1 ;;
     esac
     case $s in
-        stage1|headers|lcov|links|config|verify) ;;
+        stage1|swig|buildpython|headers|lcov|links|config|verify) ;;
         *) needs_cfg=1 ;;
     esac
 done
@@ -2650,7 +3190,9 @@ for s in $stages; do
         stage1)
             stage_stage1
             stage1_cfgs ;;
-        tools|libxml2|lcov|stage3)
+        swig|buildpython)
+            "stage_$s" ;;
+        tools|libxml2|pydeps|python|lcov|stage3)
             use_target "$host_triple"
             log "$s: host $TARGET, sysroot $sysroot, build $builddir"
             "stage_$s"
