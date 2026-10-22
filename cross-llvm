@@ -30,8 +30,9 @@
 #
 # lldb gets Python when lldb is in --llvm-projects and --with-python is on.
 # swig and buildpython are programs for this machine that stage3's build
-# runs; pydeps builds CPython's module dependencies as static archives, and
-# python installs CPython with a shared libpython into $PREFIX/python.
+# runs.  Off Windows buildpython is a link to the system's.  pydeps builds
+# CPython's module dependencies as static archives, and python installs
+# CPython with a shared libpython into $PREFIX/python.
 #
 # stage1, swig, buildpython and the patches live in --build-dir, shared by
 # every prefix and target; everything else goes under
@@ -2141,18 +2142,16 @@ check_python_elf() {
 # LLVM's and lldb's build scripts under it.  The bootstrap compiler sees its
 # own libraries, so msys2's clang64 would link zlib1.dll, libffi-8.dll and
 # the like into modules no build script uses; those modules are n/a.
-#
-# Off Windows libpython is static: a shared one needs an rpath before
-# python3 starts, and nothing else here loads it.
 stage_buildpython() {
-    local builddir=$topdir windres msystem= shared=
+    local builddir=$topdir windres msystem=MSYSTEM=MINGW64 shared=--enable-shared
     python_skipped buildpython && return 0
-    log "buildpython: CPython for this machine"
-    if test "$build_os" = windows; then
-        test -x "$stage1/bin/llvm-readobj$BUILD_EXE" ||
-            die "stage1 is not built; the build Python is checked with its llvm-readobj"
-        msystem=MSYSTEM=MINGW64 shared=--enable-shared
+    if test "$build_os" != windows; then
+        buildpython_system
+        return
     fi
+    log "buildpython: CPython for this machine"
+    test -x "$stage1/bin/llvm-readobj$BUILD_EXE" ||
+        die "stage1 is not built; the build Python is checked with its llvm-readobj"
     need autoreconf
     resolve_bootstrap
     checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
@@ -2162,7 +2161,7 @@ stage_buildpython() {
     # machine before the stage2 stages.
     set --
     windres=${bootstrap_cc%/*}/windres$BUILD_EXE
-    if test "$build_os" = windows && test -x "$windres"; then
+    if test -x "$windres"; then
         set -- WINDRES="$windres"
     fi
     # configure resolves the prefix with cd (ABS_PATH_HOST).
@@ -2200,10 +2199,29 @@ stage_buildpython() {
         CXX="$bootstrap_cxx" \
         AR=llvm-ar RANLIB=llvm-ranlib \
         "$@"
-    if test "$build_os" = windows; then
-        prune_dynload "$builddir/buildpython" "$buildpy"
-        check_python_imports "$buildpy"
-    fi
+    prune_dynload "$builddir/buildpython" "$buildpy"
+    check_python_imports "$buildpy"
+}
+
+# Off Windows the build Python is the system's, linked to where a built one
+# would be.  cpython-mingw does not build there: pathconfig.c lacks
+# <wctype.h> outside MinGW, and its Makefile builds pythonw and
+# libpython3.dll on every platform.  The host's configure wants a build
+# Python of its own major.minor, hence the versioned name; FreeBSD's
+# python314 package installs python3.14 and no python3.
+buildpython_system() {
+    local v py
+    checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
+    v=$(awk '$1 == "#define" && $2 == "PY_MAJOR_VERSION" { M = $3 }
+             $1 == "#define" && $2 == "PY_MINOR_VERSION" { m = $3 }
+             END { if (M != "" && m != "") print M "." m }' \
+        "$PYTHON_SRC/Include/patchlevel.h") || v=
+    test -n "$v" || die "no version in $PYTHON_SRC/Include/patchlevel.h"
+    py=$(command -v "python$v") ||
+        die "no python$v on PATH: cpython-mingw $PYTHON_COMMIT needs a build Python of its version"
+    log "buildpython: $buildpy/bin/python3 is $py"
+    mkdir -p -- "$buildpy/bin"
+    ln -sf -- "$py" "$buildpy/bin/python3"
 }
 
 # CPython's module dependencies for the host, static: ctypes, zlib, bz2,
