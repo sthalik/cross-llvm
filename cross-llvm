@@ -277,10 +277,10 @@ stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthread
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
 OPTS="TARGET HOST LLVM_VERSION LLVM_COMMIT PREFIX LLVM_PROJECTS
 MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT CPYTHON_COMMIT
-SWIG_COMMIT LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT SQLITE_COMMIT OPENSSL_COMMIT
+SWIG_COMMIT LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT OPENSSL_COMMIT
 BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS BUILD_DIR
 LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC CPYTHON_SRC SWIG_SRC
-LIBFFI_SRC ZLIB_SRC XZ_SRC SQLITE_SRC OPENSSL_SRC BZIP2_SRC"
+LIBFFI_SRC ZLIB_SRC XZ_SRC OPENSSL_SRC BZIP2_SRC"
 FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
 BOOLS="WITH_LIBXML2 WITH_PYTHON"
@@ -455,7 +455,6 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${LIBFFI_COMMIT:=v3.5.2}"
 : "${ZLIB_COMMIT:=v1.3.2}"
 : "${XZ_COMMIT:=v5.8.4}"
-: "${SQLITE_COMMIT:=version-3.54.1}"
 # The LTS branch, which CPython's docs recommend.
 : "${OPENSSL_COMMIT:=openssl-3.5.9}"
 : "${BZIP2_COMMIT:=bzip2-1.0.8}"
@@ -483,7 +482,6 @@ case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 : "${LIBFFI_SRC:=$basedir/libffi}"
 : "${ZLIB_SRC:=$basedir/zlib}"
 : "${XZ_SRC:=$basedir/xz}"
-: "${SQLITE_SRC:=$basedir/sqlite}"
 : "${OPENSSL_SRC:=$basedir/openssl}"
 : "${BZIP2_SRC:=$basedir/bzip2}"
 
@@ -2444,7 +2442,7 @@ buildpython_system() {
 }
 
 # CPython's module dependencies for the host, static: ctypes, zlib, bz2,
-# lzma, sqlite3, and ssl and hashlib.
+# lzma, and ssl and hashlib.
 stage_pydeps() {
     python_skipped pydeps && return 0
     log "pydeps: CPython's module dependencies for $TARGET, static"
@@ -2454,7 +2452,6 @@ stage_pydeps() {
     pydeps_zlib
     pydeps_bzip2
     pydeps_xz
-    pydeps_sqlite
     pydeps_openssl
 }
 
@@ -2537,32 +2534,6 @@ pydeps_xz() {
     cmake_stage xz "$XZ_SRC" "$@"
 }
 
-# The canonical tree builds without Tcl: autosetup compiles a jimsh with
-# CC_FOR_BUILD and runs the code generators under it.  CC_FOR_BUILD goes in
-# the environment too, because the configure wrapper builds that jimsh before
-# autosetup reads its arguments.
-#
-# The library alone.  The default goal also links the sqlite3 shell, which
-# wants zlib and Unix link flags.  Some of configure's probes run under
-# CC_FOR_BUILD, so it can find a zlib that the target compiler lacks.
-pydeps_sqlite() {
-    local make_targets=lib install_targets='install-lib install-headers'
-    resolve_bootstrap
-    checkout "$SQLITE_SRC" https://github.com/sqlite/sqlite "$SQLITE_COMMIT"
-    (CC_FOR_BUILD=$bootstrap_cc
-     export CC_FOR_BUILD
-     autoconf_stage sqlite "$SQLITE_SRC" "$pydeps/lib/libsqlite3.a" \
-         $host_flag \
-         --prefix="$(winpath "$pydeps")" \
-         --disable-shared \
-         --disable-tcl \
-         --disable-readline \
-         CC="clang --target=$TARGET" \
-         CC_FOR_BUILD="$bootstrap_cc" \
-         AR=llvm-ar \
-         ${pic:+"CFLAGS=-O2 -fPIC"})
-}
-
 # Configure is perl.  OpenSSL names its MinGW, Linux and BSD targets by
 # arch, and a host without one gets CPython without ssl.  --libdir: mingw64
 # and linux-x86_64 install into lib64 otherwise.  Configure takes -fPIC as
@@ -2602,8 +2573,8 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs sqlite=-lsqlite3 build= py_src \
-        mods='_ctypes zlib _bz2 _lzma _sqlite3'
+    local d ldflags record_extra msystem= z=zs build= py_src \
+        mods='_ctypes zlib _bz2 _lzma'
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -2625,14 +2596,10 @@ stage_python() {
     # On a Linux or FreeBSD host python3 finds libpython through $ORIGIN:
     # make turns $$ into $, and the backslash keeps the link's shell from
     # expanding it.  zlib names its static library zs on Windows alone.
-    # sqlite's SQL math functions call ceil, floor and log, which a mingw
-    # link finds in the CRT and an ELF link in libm; without -lm configure's
-    # check fails and _sqlite3 is left out.
     ldflags=-s
     if test "$host_os" != mingw; then
         ldflags='-s -Wl,-rpath,\$$ORIGIN/../lib'
         z=z
-        sqlite='-lsqlite3 -lm'
     fi
     if test -f "$pydeps/lib/libssl.a"; then
         ldflags="$ldflags $(sed -n 's/^Libs\.private: *//p' "$pydeps/lib/pkgconfig/libcrypto.pc" | tr -d '\r')"
@@ -2682,7 +2649,7 @@ stage_python() {
         ZLIB_CFLAGS="-I$d/include" ZLIB_LIBS="-L$d/lib -l$z" \
         BZIP2_CFLAGS="-I$d/include" BZIP2_LIBS="-L$d/lib -lbz2" \
         LIBLZMA_CFLAGS="-I$d/include -DLZMA_API_STATIC" LIBLZMA_LIBS="-L$d/lib -llzma" \
-        LIBSQLITE3_CFLAGS="-I$d/include" LIBSQLITE3_LIBS="-L$d/lib $sqlite" \
+        py_cv_module__sqlite3=n/a \
         LDFLAGS="$ldflags" \
         CC="clang --target=$TARGET" \
         CXX="clang++ --target=$TARGET" \
@@ -3639,7 +3606,7 @@ IDL
 # shows which install that was.  The imports cover every module pydeps built
 # a dependency for.  The host's own python3 then loads lldb's _lldb module.
 verify_python() {
-    local mods=os,sys,ctypes,zlib,bz2,lzma,sqlite3 want out
+    local mods=os,sys,ctypes,zlib,bz2,lzma want out
     test -z "${python_verified:-}" || return 0
     python_verified=1
     python_enabled || return 0
