@@ -296,6 +296,9 @@ usage() {
     done
     printf '\n--target takes a comma-separated list of arches or their aliases,\n'
     printf 'or all.  --help-targets lists them.\n'
+    printf '\nCC and CXX name the compiler for what runs during the build: stage1,\n'
+    printf 'swig, the build Python, and native tools for another --host.  Default\n'
+    printf 'cc and c++.\n'
 }
 
 # It has to be the util-linux getopt: the BSD one has no --long and does not
