@@ -404,6 +404,10 @@ case "${OS-}" in
     *) EXE= ;;
 esac
 
+# A Windows program's text-mode stdout ends lines in CRLF.  MSYS bash and
+# busybox drop the CR in $(...), dash keeps it.
+CR=$(printf '\r')
+
 # The shell running this script fixes every derived path's dialect: Cygwin
 # gives /d/..., busybox-w32 gives D:/.... cmake, ninja and git take either.
 # autoconf cannot: a drive colon in $srcdir splits ac_aux_dir_candidates on
@@ -1401,7 +1405,7 @@ stage_tools() {
 }
 
 stage_sanitizers() {
-    local dll rel cr
+    local dll rel
     log "stage2: compiler-rt sanitizers, profile and fuzzer"
     resolve_resource_dirs
     # -S runtimes, not -S llvm with ENABLE_PROJECTS=clang: build.sh rebuilt the
@@ -1449,9 +1453,8 @@ stage_sanitizers() {
     #
     # The manifest has CRLF line ends, which sh keeps, and no final newline.
     mkdir -p -- "$PREFIX/bin"
-    cr=$(printf '\r')
     while IFS= read -r dll || test -n "$dll"; do
-        dll=${dll%"$cr"}
+        dll=${dll%"$CR"}
         case $dll in *.dll) ;; *) continue ;; esac
         rel=${dll#"$resource_dir"/}
         test "$rel" != "$dll" || die "sanitizers: $dll is outside $resource_dir"
@@ -1782,6 +1785,7 @@ expect() {
     local out
     test "$runs" = yes || return 0
     out=$(clean_run "./$1.exe") || die "$1.exe died"
+    out=${out%"$CR"}
     test "$out" = "$2" || die "$1.exe printed '$out', expected '$2'"
 }
 
@@ -2103,6 +2107,7 @@ IDL
              test "$runs" = yes || continue
              for x in f:winpthreads tf:libcxx; do
                  out=$(clean_run "./${x%%:*}$daz.exe") || die "${x%%:*}$daz.exe died"
+                 out=${out%"$CR"}
                  case "$daz,$out" in
                      ',8040 8040'|'-mno-daz-ftz,0000 0000') ;;
                      ,0000*) die "main runs without FTZ and DAZ; run the config stage" ;;
@@ -2118,6 +2123,7 @@ IDL
          clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 cw.cpp -o cw.exe
          if test "$runs" = yes; then
              out=$(clean_run ./cw.exe) || die "cw.exe died"
+             out=${out%"$CR"}
              test "$out" = 007f ||
                  die "a std::thread starts at x87 control word $out, expected 007f; run libcxx"
          fi
