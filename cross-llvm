@@ -1,20 +1,32 @@
 #!/bin/sh
 #
-# Build a self-contained LLVM/clang toolchain for x86_64-w64-mingw32.
+# Build a self-contained LLVM/clang toolchain for mingw-w64, with a sysroot for
+# each --target, that runs on --host (default: this machine).
 #
 #   stage1  native clang+lld built by msys2's clang64, linked -static so it has no
 #           libc++.dll / libLLVM.dll dependency.  No LTO: this is the compiler that
 #           links everything else, and an LTO link of clang needs upwards of 100 GB.
 #           Installed into its own prefix that no later stage overwrites.
-#   stage2  the sysroot -- mingw-w64 headers and CRT, compiler-rt, libunwind/libc++abi/
-#           libc++, winpthreads, sanitizers.  Built by stage1 into $PREFIX/$TARGET.
-#   stage3  the shipped toolchain.  Built by stage1 against stage2.
+#   stage2  the sysroots -- mingw-w64 headers and CRT, compiler-rt, libunwind/libc++abi/
+#           libc++, winpthreads, sanitizers.  Built by stage1 into $PREFIX/<triple>,
+#           one per --target.
+#   stage3  the shipped toolchain, for --host.  Built by stage1 against the host's
+#           sysroot.
 #
 # --lto covers libc++abi and libc++, nothing else.  libunwind is always native,
 # for the reason stage_libunwind gives.  compiler-rt forces -fno-lto on itself
 # (AddCompilerRT.cmake:179-185).  stage3 is native because each of its 149
 # executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
+#
+# stage1 and the patches live in build/, shared by every prefix and target;
+# everything else goes under build/<prefix name>/<triple>.  tools, lcov and
+# stage3 install programs for --host into $PREFIX/bin, and libxml2 is linked
+# into stage3 alone; these four run once, for --host.  Every other stage runs
+# once per --target, in list order.  Stages run in --help's order, whatever
+# order they are named in.  The first --target is clang's default and owns
+# the unprefixed names: cc, ld, as, widl, bin/libomp.dll.  --help-targets
+# lists the arches.
 #
 # Usage: ./cross-llvm [option...] [stage...]   (--help lists the options)
 # Env:   CC and CXX name the bootstrap compiler, clang or gcc; every option
@@ -76,16 +88,112 @@ compiler_path() {
     winpath "$p"
 }
 
+# True when the preprocessor condition $1 holds for $TARGET under compiler $2.
+target_if() {
+    printf '#if !(%s)\n#error no\n#endif\n' "$1" |
+        "$2" --target="$TARGET" -E -x c - >/dev/null 2>&1
+}
+
 # cmake needs SeCreateSymbolicLinkPrivilege for LLVM_USE_SYMLINKS and gives up
 # quietly without it. Fail now, not at an install step hours away.
 check_symlinks() {
-    local d=$builddir/.symlink-probe
+    local d=$topdir/.symlink-probe
     rm -rf -- "$d"
     mkdir -p -- "$d"
     : > "$d/real"
     cmake -E create_symlink real "$d/link" 2>/dev/null && test -e "$d/link" ||
-        die "cmake cannot create symlinks under $builddir; enable Developer Mode or grant SeCreateSymbolicLinkPrivilege"
+        die "cmake cannot create symlinks under $topdir; enable Developer Mode or grant SeCreateSymbolicLinkPrivilege"
     rm -rf -- "$d"
+}
+
+##### targets ################################################################
+
+# Every arch this script can build, one row each; '-' marks an empty field.
+#   arch alias backend machine machine-value cmake-processor asan crt-flags
+# machine is the PE IMAGE_FILE_MACHINE_ name (mingw-w64 winnt.h:7576-7604),
+# cmake-processor the PROCESSOR_ARCHITECTURE spelling CMake uses for a native
+# build, asan whether compiler-rt builds it there (AllSupportedArchDefs.cmake:63:
+# X86 and X86_64 only on Windows), crt-flags what puts mingw-w64-crt's lib/ on
+# that arch (configure.ac:189-214), commas for spaces.  An aarch64 compiler
+# answers configure's default -m32/-m64 probes with ARM code in the x86 dirs.
+target_table() {
+    cat <<'EOF'
+x86_64  amd64 X86     AMD64 0x8664 AMD64 yes --disable-lib32,--enable-lib64
+i686    x86   X86     I386  0x14c  x86   yes --enable-lib32,--disable-lib64
+aarch64 arm64 AArch64 ARM64 0xaa64 ARM64 no  --disable-lib32,--disable-lib64,--enable-libarm64
+armv7   -     ARM     ARMNT 0x1c4  ARM   no  --disable-lib32,--disable-lib64,--enable-libarm32
+EOF
+}
+
+# Sets row_* from the row whose arch or alias is $1, or $1 minus -w64-mingw32.
+# An alias never reaches clang: it keeps the spelling (amd64-w64-mingw32
+# normalizes to amd64-w64-windows-gnu), so amd64 would get its own sysroot.
+target_row() {
+    local name=${1%-w64-mingw32} a al be mn mv pr as cr
+    while IFS=' ' read -r a al be mn mv pr as cr; do
+        if test "$name" = "$a" || test "$name" = "$al"; then
+            row_arch=$a row_backend=$be row_machine=$mn row_machine_value=$mv
+            row_processor=$pr row_asan=$as row_crt=$(printf '%s' "$cr" | tr , ' ')
+            return 0
+        fi
+    done <<EOF
+$(target_table)
+EOF
+    return 1
+}
+
+table_names() {
+    target_table | while IFS=' ' read -r a al rest; do
+        printf ' %s' "$a"
+        test "$al" = - || printf ' (%s)' "$al"
+    done
+}
+
+# The backends of the rows whose triples are in $1, or of every row for 'all',
+# ';'-joined in table order so the order of --target cannot change a record.
+backends_of() {
+    local want=$1 out= a al be rest
+    while IFS=' ' read -r a al be rest; do
+        case " $want " in
+            " all "|*" $a-w64-mingw32 "*) ;;
+            *) continue ;;
+        esac
+        case ";$out;" in
+            *";$be;"*) ;;
+            *) out=${out:+$out;}$be ;;
+        esac
+    done <<EOF
+$(target_table)
+EOF
+    printf '%s\n' "$out"
+}
+
+# The PE Machine value of file $1, as 0x%x.  od rather than llvm-readobj:
+# this runs before anything is built.  e_lfanew is at 0x3c, Machine follows
+# the 4-byte signature.  Bytes are combined by hand, so host order is moot.
+pe_machine() {
+    local f=$1 b
+    b=$(od -An -tu1 -j60 -N4 -- "$f") || die "cannot read $f"
+    set -- $b
+    test $# -eq 4 || die "$f is too short for a PE file"
+    b=$(od -An -tu1 -j$(($1 + $2 * 256 + $3 * 65536 + $4 * 16777216 + 4)) -N2 -- "$f") ||
+        die "cannot read $f"
+    set -- $b
+    test $# -eq 2 || die "$f is too short for a PE file"
+    printf '0x%x\n' $(($1 + $2 * 256))
+}
+
+# Sets TARGET and what follows from it.  Nothing reads them before this runs.
+use_target() {
+    TARGET=$1
+    target_row "$TARGET" || die "no table row for $TARGET"
+    t_backend=$row_backend t_machine=$row_machine t_machine_value=$row_machine_value
+    t_asan=$row_asan t_crt=$row_crt
+    sysroot=$PREFIX/$TARGET
+    builddir=$pdir/$TARGET
+    # For autoconf's RC: without --target, llvm-windres compiles for the
+    # triple it was built with (llvm-rc.cpp:422-436).
+    rc="llvm-windres --target=$TARGET"
 }
 
 # CMake and mingw-w64's configure both want DOS-style paths; MSYS-style ones
@@ -117,10 +225,10 @@ stages="stage1 headers crt builtins libunwind libcxx winpthreads tools sanitizer
 
 # One list drives the getopt spec, the parse and --help: TARGET is --target,
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
-OPTS="TARGET LLVM_VERSION LLVM_COMMIT PREFIX LLVM_TARGETS LLVM_PROJECTS
+OPTS="TARGET HOST LLVM_VERSION LLVM_COMMIT PREFIX LLVM_PROJECTS
 MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT
 LTO JOBS LINK_JOBS LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC"
-FLAGS="SYNC KEEP"
+FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
 BOOLS="WITH_LIBXML2"
 
@@ -234,11 +342,13 @@ unset opt_n opt_v
 
 ##### configuration ##########################################################
 
-: "${TARGET:=x86_64-w64-mingw32}"
+# Unset only: an explicit --target= is an error, caught by the list parse.
+: "${TARGET=x86_64}"
 : "${LLVM_VERSION:=23.1.3}"
 : "${LLVM_COMMIT:=llvmorg-$LLVM_VERSION}"
 : "${PREFIX:=d:/dev/llvm-VERSION}"
-: "${LLVM_TARGETS:=X86}"
+test -z "${LLVM_TARGETS+set}" ||
+    die "LLVM_TARGETS is gone: stage3's backends follow --target, and stage1 builds every table backend"
 : "${LLVM_PROJECTS:=clang;lld;lldb;polly}"
 : "${MINGW_COMMIT:=master}"
 : "${LIBXML2_COMMIT:=master}"
@@ -314,17 +424,245 @@ case $basedir in
         ;;
 esac
 
-need cmake ninja git sed "$SH" "$MAKE"
+need cmake ninja git sed awk od "$SH" "$MAKE"
 
 # PREFIX is DOS-style because it reaches mingw-w64's configure, which has no
 # MSYS layer to convert it. Everything under build/ stays MSYS-style so it can
 # go on PATH, where a drive letter would read as a separator; MSYS converts
 # those for cmake on the way through.
 PREFIX=$(winpath "$PREFIX")
-sysroot=$PREFIX/$TARGET
-builddir=$basedir/build
-stage1=$builddir/stage1-prefix
-xml2root=$builddir/libxml2-prefix
+PREFIX=${PREFIX%/}
+# build/ holds what every prefix and target shares: stage1 and the patches,
+# whose sources are shared too.  Everything else goes under
+# build/<prefix name>/<triple>, so a second prefix never wipes the first one's
+# builds; the argument records keep two prefixes of the same name apart.
+topdir=$basedir/build
+stage1=$topdir/stage1-prefix
+pdir=$topdir/${PREFIX##*/}
+case ${PREFIX##*/} in
+    ''|*:) die "--prefix: $PREFIX has no directory name" ;;
+esac
+
+# This machine's triple: stage1's, native by construction, or before stage1
+# exists the bootstrap compiler's.  build_arch is its table arch, empty off
+# Windows, where nothing built here can run.
+build_triple= build_arch=
+if test -x "$stage1/bin/clang$EXE"; then
+    build_triple=$("$stage1/bin/clang$EXE" --no-default-config -print-target-triple) ||
+        die "$stage1/bin/clang$EXE does not run"
+elif command -v -- "$bootstrap_cc" >/dev/null 2>&1; then
+    build_triple=$("$bootstrap_cc" -dumpmachine) || die "$bootstrap_cc -dumpmachine failed"
+fi
+case $build_triple in
+    *-windows-*|*-mingw32*)
+        if target_row "${build_triple%%-*}"; then
+            build_arch=$row_arch
+        fi ;;
+esac
+
+# yes when compiler $1 can generate code for triple $2 (scratch file stem $3),
+# no when it cannot, - when there is no such compiler.
+can_generate() {
+    if test ! -x "$1"; then
+        echo -
+    elif "$1" --no-default-config --target="$2" -S "$3.c" -o "$3.s" \
+            </dev/null >/dev/null 2>&1; then
+        echo yes
+    else
+        echo no
+    fi
+}
+
+help_targets() {
+    local a al be mn mv pr as cr s p d=$topdir/.backend-probe pc=-
+    mkdir -p -- "$topdir"
+    : > "$d.c"
+    # Only a clang that runs natively is asked; an emulated one is not worth
+    # the probe here.
+    if test -f "$PREFIX/bin/clang$EXE" && test -n "$build_arch"; then
+        target_row "$build_arch"
+        if test "$(pe_machine "$PREFIX/bin/clang$EXE")" = "$row_machine_value"; then
+            pc=$PREFIX/bin/clang$EXE
+        fi
+    fi
+    printf '%-8s %-6s %-8s %-6s %-5s %-6s %-6s %s\n' \
+        arch alias backend PE asan stage1 prefix crt
+    while IFS=' ' read -r a al be mn mv pr as cr; do
+        s=$(can_generate "$stage1/bin/clang$EXE" "$a-w64-mingw32" "$d")
+        p=$(can_generate "$pc" "$a-w64-mingw32" "$d")
+        printf '%-8s %-6s %-8s %-6s %-5s %-6s %-6s %s\n' \
+            "$a" "$al" "$be" "$mn" "$as" "$s" "$p" "$(printf '%s' "$cr" | tr , ' ')"
+    done <<EOF
+$(target_table)
+EOF
+    rm -f -- "$d.c" "$d.s"
+    printf '\nstage1, prefix: whether that clang generates code for the arch; - when\n'
+    printf 'it is absent or, for the prefix, not native here.\n'
+    printf -- '--target defaults to x86_64, --host to this machine%s.\n' \
+        "${build_arch:+ ($build_arch)}"
+}
+
+# --help-targets comes before the parse, so a bad --target cannot stop it.
+if test -n "${HELP_TARGETS:-}"; then
+    help_targets
+    exit 0
+fi
+
+# The host runs $PREFIX/bin: stage3, tools and the wrappers are built for it.
+# Omitted, it is this machine, as autoconf's --host is.
+if test -n "${HOST:-}"; then
+    target_row "$HOST" || die "--host: unknown arch $HOST; known:$(table_names)"
+else
+    test -n "$build_triple" ||
+        die "no stage1 and no $bootstrap_cc on PATH to tell this machine's triple; pass --host or CC"
+    test -n "$build_arch" ||
+        die "this machine is $build_triple, which has no table row; pass --host"
+    target_row "$build_arch"
+fi
+host_arch=$row_arch host_triple=$row_arch-w64-mingw32 host_backend=$row_backend
+host_machine=$row_machine host_machine_value=$row_machine_value
+host_processor=$row_processor
+
+# Checked on the raw string: IFS splitting drops a trailing empty field.
+case $TARGET in
+    ''|,*|*,|*,,*) die "--target: empty element in '$TARGET'" ;;
+esac
+targets=
+opt_v=$TARGET,
+while test -n "$opt_v"; do
+    target_row "${opt_v%%,*}" ||
+        die "--target: unknown arch ${opt_v%%,*}; known:$(table_names)"
+    case " $targets " in
+        *" $row_arch-w64-mingw32 "*) die "--target: $row_arch is listed twice" ;;
+    esac
+    targets=${targets:+$targets }$row_arch-w64-mingw32
+    opt_v=${opt_v#*,}
+done
+unset opt_v
+default_target=${targets%% *}
+stage3_backends=$(backends_of "$targets")
+# stage1 is shared by every prefix: building every backend once beats
+# rebuilding it whenever two runs list different arches.
+stage1_backends=$(backends_of all)
+xml2root=$pdir/$host_triple/libxml2-prefix
+
+# A prefix holds one host's programs.  Building another host's into it would
+# leave a mix, and replacing a live toolchain should take a new --prefix.
+if test -n "$EXE" && test -f "$PREFIX/bin/clang$EXE"; then
+    opt_v=$(pe_machine "$PREFIX/bin/clang$EXE")
+    if test "$opt_v" != "$host_machine_value"; then
+        opt_n=$(target_table | while IFS=' ' read -r a al be mn mv rest; do
+            test "$mv" != "$opt_v" || printf '%s\n' "$a"
+        done)
+        die "$PREFIX/bin/clang$EXE runs on ${opt_n:-machine $opt_v}, not $host_arch;" \
+            "pass --host=${opt_n:-<its arch>} or another --prefix"
+    fi
+    unset opt_v opt_n
+fi
+
+# GetMachineTypeAttributes for PE Machine $1, into machine_rc: 0 when it runs
+# here, natively or emulated, 1 when it does not, 2 when the API is missing
+# (Windows before build 22000) or fails.  Built by the bootstrap compiler, the
+# one compiler sure to make programs for this machine: stage1 needs a sysroot
+# for it, which a cross prefix may lack.
+machine_runs() {
+    local d=$topdir/.machine-probe
+    if test -z "$build_arch"; then
+        machine_rc=1
+        return 0
+    fi
+    if test -z "${machine_probe:-}"; then
+        need "$bootstrap_cc"
+        mkdir -p -- "$d"
+        cat > "$d/probe.c" <<'C'
+#include <windows.h>
+#include <stdlib.h>
+
+/* Declared in processthreadsapi.h only by newer headers. */
+typedef HRESULT (WINAPI *get_attrs_fn)(USHORT, int *);
+
+int main(int argc, char **argv)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    get_attrs_fn f;
+    int attrs = 0;
+    if (argc != 2 || !k)
+        return 2;
+    f = (get_attrs_fn)(void (*)(void))GetProcAddress(k, "GetMachineTypeAttributes");
+    if (!f || FAILED(f((USHORT)strtoul(argv[1], NULL, 0), &attrs)))
+        return 2;
+    return (attrs & 1) ? 0 : 1; /* UserEnabled */
+}
+C
+        run "$bootstrap_cc" -O2 "$d/probe.c" -o "$d/probe$EXE"
+        machine_probe=$d/probe$EXE
+    fi
+    machine_rc=0
+    "$machine_probe" "$1" || machine_rc=$?
+    case $machine_rc in
+        0|1|2) ;;
+        *) die "$machine_probe $1 exited $machine_rc" ;;
+    esac
+}
+
+# $1 from stage3's argument record for this prefix and host: what the
+# prefix's clang was configured with, for when it cannot run here.
+stage3_record() {
+    local f=$pdir/$host_triple/.args-llvm
+    test -f "$f" ||
+        die "$PREFIX/bin/clang$EXE cannot run here and there is no $f; run stage3"
+    grep -qxF -- "-DCMAKE_INSTALL_PREFIX=$PREFIX" "$f" || die "$f is not for $PREFIX"
+    sed -n "s/^-D$1=//p" "$f"
+}
+
+# What the prefix's clang is: whether it runs here (prefix_runs) and the
+# triple of its default target's table row (prefix_default, empty without a
+# clang).  Redone after stage3.
+refresh_prefix() {
+    prefix_runs=no prefix_default=
+    test -f "$PREFIX/bin/clang$EXE" || return 0
+    if test "$host_arch" = "$build_arch"; then
+        prefix_runs=yes
+    else
+        machine_runs "$host_machine_value"
+        if test "$machine_rc" = 0; then
+            prefix_runs=yes
+        fi
+    fi
+    if test $prefix_runs = yes; then
+        prefix_default=$("$PREFIX/bin/clang$EXE" --no-default-config -print-target-triple) ||
+            die "$PREFIX/bin/clang$EXE does not run"
+    else
+        prefix_default=$(stage3_record LLVM_DEFAULT_TARGET_TRIPLE)
+    fi
+    target_row "${prefix_default%%-*}" ||
+        die "$PREFIX/bin/clang$EXE defaults to $prefix_default, which has no table row"
+    prefix_default=$row_arch-w64-mingw32
+}
+refresh_prefix
+
+# yes when the run for triple $1 owns the unprefixed names: $1 is the
+# prefix's default triple, which is the first --target when this run builds
+# stage3 or the prefix has no clang yet.
+owner_of() {
+    local d=$prefix_default
+    if test -z "$d" || test -n "${stage3_requested:-}"; then
+        d=$default_target
+    fi
+    test "$1" = "$d" && echo yes || echo no
+}
+
+# clang's spelling of triple $1, which names its <triple>.cfg.
+normalize() {
+    local c=$stage1/bin/clang$EXE
+    if test ! -x "$c"; then
+        test "$prefix_runs" = yes ||
+            die "stage1 is not built, and $PREFIX/bin/clang$EXE cannot run here"
+        c=$PREFIX/bin/clang$EXE
+    fi
+    "$c" --no-default-config --target="$1" -print-target-triple ||
+        die "$c cannot normalize $1"
+}
 
 check_symlinks
 
@@ -421,7 +759,7 @@ preset_no_dylib() {
 STATIC_LDFLAGS="-static -rtlib=compiler-rt -unwindlib=libunwind -stdlib=libc++ -fuse-ld=lld"
 
 # CMake splits these values on whitespace itself, so nothing holding a path may
-# go in here -- see DEFAULT_SYSROOT in stage_stage1 for the same constraint.
+# go in here -- see stage1_cfg for the same constraint.
 # $1 extra compile flags, $2 extra link flags.
 preset_static_link() {
     local cflags="${1:-}" ldflags="$STATIC_LDFLAGS${2:+ $2}"
@@ -502,8 +840,14 @@ preset_libcxx_static() {
 
 ##### runners ################################################################
 
+checked_out=
 checkout() {
     local dir=$1 url=$2 commit=$3
+    # Once per run: per-target stages would otherwise fetch per target.
+    case " $checked_out " in
+        *" $dir "*) return 0 ;;
+    esac
+    checked_out="$checked_out $dir"
     # An interrupted checkout leaves .git, a partial tree and an unborn HEAD.
     # Taking .git alone as done fails much later, inside cmake.
     if test -e "$dir/.git"; then
@@ -523,11 +867,11 @@ checkout() {
 # Apply the diff on stdin to the git tree $1.  The --sync checkout discards
 # it, so each stage re-applies its own on every run.  A diff already in place
 # is left alone and its files keep the mtimes ninja and make last saw.  The
-# copy in $builddir/patches is what gets reversed once the heredoc changes.
+# copy in $topdir/patches is what gets reversed once the heredoc changes.
 # A renamed or deleted heredoc leaves its old diff applied to $dir.
 apply_patch() {
-    local dir=$1 name=$2 p=$builddir/patches/$2.patch
-    mkdir -p -- "$builddir/patches"
+    local dir=$1 name=$2 p=$topdir/patches/$2.patch
+    mkdir -p -- "$topdir/patches"
     cat > "$p.new"
     if (cd -- "$dir" && git apply --reverse --check "$p.new") 2>/dev/null; then
         mv -f -- "$p.new" "$p"
@@ -541,7 +885,7 @@ apply_patch() {
     fi
     (cd -- "$dir" && run git apply "$p.new") ||
         die "$name no longer applies to $dir; update the diff in $self," \
-            "or reverse a renamed diff's old copy in $builddir/patches"
+            "or reverse a renamed diff's old copy in $topdir/patches"
     mv -f -- "$p.new" "$p"
 }
 
@@ -617,16 +961,21 @@ autoconf_stage() {
     mkdir -p -- "$b"
     (cd -- "$b"
      # unixpath: a drive colon in $srcdir splits autoconf's aux-dir search.
-     run "$SH" "$(unixpath "$src")/configure" "$@"
+     run "$SH" "$(unixpath "$src")/configure" "$@")
+    # Saved once configure has accepted it, as cmake_stage does, so a failed
+    # make resumes in place.
+    mv -f -- "$saved.new" "$saved"
+    (cd -- "$b"
      run "$MAKE" -j"$JOBS"
      run "$MAKE" install)
     touch -- "$b/.done"
-    mv -f -- "$saved.new" "$saved"
 }
 
 ##### stages #################################################################
 
 stage_stage1() {
+    # Shared by every target, so its build and argument record are too.
+    local builddir=$topdir
     log "stage1: native clang+lld, statically linked, no LTO"
     need "$bootstrap_cc" "$bootstrap_cxx"
     bootstrap_cc=$(compiler_path "$bootstrap_cc")
@@ -640,8 +989,12 @@ stage_stage1() {
     log "stage1: bootstrap $bootstrap_cc${bootstrap_clang:+ (clang)}"
     checkout "$LLVM_SRC" https://github.com/llvm/llvm-project "$LLVM_COMMIT"
     resolve_resource_dirs
-    # DEFAULT_SYSROOT only here: autoconf word-splits CC, so a spaced sysroot
-    # cannot travel inside it. stage3 must stay relocatable and gets none.
+    # No DEFAULT_SYSROOT: one stage1 serves every target, so the sysroot comes
+    # from stage1_cfg.
+    #
+    # Every table backend, whatever --target says: stage1 is shared by every
+    # prefix, and a backend list that followed --target would rebuild it
+    # whenever two runs list different arches.
     #
     # LLVM_USE_SYMLINKS follows CMAKE_HOST_UNIX: a Windows install copies every
     # alias instead of linking it, starting with three 103 MB clang binaries.
@@ -655,10 +1008,9 @@ stage_stage1() {
         -DCMAKE_C_COMPILER="$bootstrap_cc" \
         -DCMAKE_CXX_COMPILER="$bootstrap_cxx" \
         -DLLVM_ENABLE_PROJECTS="clang;lld" \
-        -DLLVM_TARGETS_TO_BUILD="$LLVM_TARGETS" \
+        -DLLVM_TARGETS_TO_BUILD="$stage1_backends" \
         -DLLVM_USE_SYMLINKS=ON \
         -DLLVM_ENABLE_LTO=OFF \
-        -DDEFAULT_SYSROOT="$sysroot" \
         -DCLANG_DEFAULT_LINKER=lld \
         -DCLANG_DEFAULT_RTLIB=compiler-rt \
         -DCLANG_DEFAULT_UNWINDLIB=libunwind \
@@ -670,8 +1022,51 @@ stage_stage1() {
     # -print-prog-name=ld, then looks for a program spelled exactly ld.  lld
     # installs ld.lld and never that name, so the alias goes beside clang,
     # where -print-prog-name finds it and answers with an absolute path.
-    # stage_links makes the same alias in $PREFIX/bin, long after stage2.
+    # $PREFIX/bin gets an ld wrapper in stage_links, long after stage2.
     bin_link "ld$EXE" "ld.lld$EXE" "$stage1/bin"
+}
+
+# The sysroot goes in <triple>.cfg beside stage1's clang, not in CC: autoconf
+# word-splits CC, so a spaced sysroot cannot travel inside it.  One file per
+# triple lets every target share stage1.  The probe catches a stage1 built
+# without this target's backend before any stage2 build trips over it.
+# Without the cfg, stage1 would compile against the sysroot an older stage1
+# baked in, another target's, whose headers can be identical, so the compile
+# line is checked.
+stage1_cfg() {
+    local clang=$stage1/bin/clang$EXE probe=$builddir/.backend-probe cfg out
+    mkdir -p -- "$builddir"
+    : > "$probe.c"
+    "$clang" --no-default-config --target="$TARGET" -S "$probe.c" -o "$probe.s" ||
+        die "stage1 cannot generate code for $TARGET; add stage1 to the stages"
+    cfg=$stage1/bin/$(normalize "$TARGET").cfg
+    printf '%s\n' "--sysroot=\"$sysroot\"" > "$cfg.new.$$"
+    mv -f -- "$cfg.new.$$" "$cfg"
+    out=$("$clang" --target="$TARGET" -### -c "$probe.c" 2>&1) ||
+        die "stage1 cannot compile for $TARGET"
+    case $out in
+        *"$sysroot"*) ;;
+        *) die "stage1 ignores $cfg: its $TARGET compile line lacks $sysroot" ;;
+    esac
+    # Only now: given a missing input, clang prints no sysroot and exits 1.
+    rm -f -- "$probe.c" "$probe.s"
+}
+
+# Every listed target's cfg, and the host's when a host stage runs: tools
+# and stage3 reach the host sysroot through it alone.
+stage1_cfgs() {
+    local t
+    for t in $targets; do
+        use_target "$t"
+        stage1_cfg
+    done
+    case " $targets " in
+        *" $host_triple "*) ;;
+        *) if test -n "$host_stages_requested"; then
+               use_target "$host_triple"
+               stage1_cfg
+           fi ;;
+    esac
 }
 
 stage_headers() {
@@ -693,6 +1088,8 @@ stage_crt() {
     log "stage2: mingw-w64 CRT"
     test -x "$stage1/bin/clang$EXE" ||
         die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
+    # Only the half that configure puts in lib/, from the target table.
+    #
     # configure uses AC_NO_EXECUTABLES, so this runs before compiler-rt exists.
     # The CRT only produces archives; it never links.
     #
@@ -705,13 +1102,13 @@ stage_crt() {
         --host="$TARGET" \
         --prefix="$sysroot" \
         --with-sysroot="$sysroot" \
-        --disable-lib32 --enable-lib64 \
+        $t_crt \
         --with-default-msvcrt="$DEFAULT_MSVCRT" \
         --enable-silent-rules \
         --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
-        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC=llvm-windres
+        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 
     # The driver appends -lssp -lssp_nonshared under -fstack-protector whether
     # or not mingw-w64 built them. Empty archives turn a link error into a no-op.
@@ -719,6 +1116,11 @@ stage_crt() {
     for i in libssp libssp_nonshared; do
         test -f "$sysroot/lib/$i.a" || run llvm-ar rcs "$sysroot/lib/$i.a"
     done
+
+    if ! target_if 'defined(__SSE__)' clang; then
+        log "crt: no crtfastmath.o, $TARGET has no MXCSR"
+        return 0
+    fi
 
     # The driver links crtfastmath.o under -mdaz-ftz, and without -shared under
     # -ffast-math, -funsafe-math-optimizations, -ffp-model=fast|aggressive or
@@ -895,7 +1297,7 @@ PATCH
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx" \
         -DLIBCXX_INSTALL_MODULES=ON \
-        -DLIBCXX_INSTALL_MODULES_DIR="$PREFIX/share/libc++/v1"
+        -DLIBCXX_INSTALL_MODULES_DIR="$sysroot/share/libc++/v1"
     argv_end
     cmake_stage libcxx "$LLVM_SRC/runtimes" "$@"
 }
@@ -949,14 +1351,15 @@ PATCH
         --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
-        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC=llvm-windres
+        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 }
 
-# gendef and widl are host tools, not target libraries, so they install into
-# $PREFIX/bin.  Still built with --host=$TARGET: the alternative compiler here
-# is MSYS gcc, whose output would carry a msys-2.0.dll dependency.
+# gendef and widl are programs for --host, built once per run, so they
+# install into $PREFIX/bin.  Built by stage1 with --host=$TARGET, the host's
+# triple here: the alternative compiler is MSYS gcc, whose output would carry
+# a msys-2.0.dll dependency.
 stage_tools() {
-    log "stage2: mingw-w64 gendef and widl"
+    log "stage2: mingw-w64 gendef and widl, for $TARGET"
     test -x "$stage1/bin/clang$EXE" ||
         die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
     checkout "$MINGW_SRC" https://github.com/mingw-w64/mingw-w64 "$MINGW_COMMIT"
@@ -969,30 +1372,36 @@ stage_tools() {
         --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
-        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC=llvm-windres
+        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 
-    # --target is what renames it to $TARGET-widl: AC_CANONICAL_TARGET sets
-    # program_prefix from target_alias, and only when --target was given.
+    # One widl, for the default target.  --target is what renames it to
+    # $default_target-widl: AC_CANONICAL_TARGET sets program_prefix from
+    # target_alias, and only when --target was given.  The other targets get
+    # wrappers in stage_links that pass -b.
     #
     # No --with-widl-includedir.  Its default is <prefix>/<target>/include,
     # which is the sysroot, and widl re-derives that path from its own location
     # at run time (tools.h:820), so the prefix stays movable.
     autoconf_stage widl "$MINGW_SRC/mingw-w64-tools/widl" \
-        "$PREFIX/bin/$TARGET-widl$EXE" \
+        "$PREFIX/bin/$default_target-widl$EXE" \
         --host="$TARGET" \
-        --target="$TARGET" \
+        --target="$default_target" \
         --prefix="$PREFIX" \
         --enable-silent-rules \
         --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
-        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC=llvm-windres
+        AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 
-    bin_link "widl$EXE" "$TARGET-widl$EXE"
+    if test "$(owner_of "$default_target")" = yes; then
+        bin_link "widl$EXE" "$default_target-widl$EXE"
+    else
+        log "tools: widl stays as it is; $default_target is not the prefix's default target"
+    fi
 }
 
 stage_sanitizers() {
-    local dll base
+    local dll rel cr
     log "stage2: compiler-rt sanitizers, profile and fuzzer"
     resolve_resource_dirs
     # -S runtimes, not -S llvm with ENABLE_PROJECTS=clang: build.sh rebuilt the
@@ -1031,14 +1440,23 @@ stage_sanitizers() {
     # native process, the loader included.  ln normalises the separators, under
     # busybox as well.  The target has to exist when the link is made, or the
     # file/directory flag is guessed and the result dangles.
+    #
+    # The DLLs come from this build's install manifest: the resource dir also
+    # holds other targets' DLLs, and their names and directory are
+    # compiler-rt's to choose.  The --prefix install above ran last, so every
+    # line starts with $resource_dir.  The names carry the arch, so every
+    # target links its own.
+    #
+    # The manifest has CRLF line ends, which sh keeps, and no final newline.
     mkdir -p -- "$PREFIX/bin"
-    for dll in "$resource_dir"/lib/windows/*.dll; do
-        test -f "$dll" || continue
-        base=${dll##*/}
-        rm -f -- "$PREFIX/bin/$base"
-        run ln -s -- "../lib/clang/$llvm_major/lib/windows/$base" "$PREFIX/bin/$base"
-        test -e "$PREFIX/bin/$base" || die "dangling link: $PREFIX/bin/$base"
-    done
+    cr=$(printf '\r')
+    while IFS= read -r dll || test -n "$dll"; do
+        dll=${dll%"$cr"}
+        case $dll in *.dll) ;; *) continue ;; esac
+        rel=${dll#"$resource_dir"/}
+        test "$rel" != "$dll" || die "sanitizers: $dll is outside $resource_dir"
+        bin_link "${dll##*/}" "../lib/clang/$llvm_major/$rel"
+    done < "$builddir/compiler-rt-sanitizers/install_manifest.txt"
 }
 
 stage_openmp() {
@@ -1049,9 +1467,9 @@ stage_openmp() {
     # openmp/runtime enables ASM_MASM under WIN32, so CMake goes looking for
     # ml64.exe. llvm-ml stands in, but assembles as ml unless told -m64.
     local masmflags=
-    case "$TARGET" in
-        x86_64-*) masmflags=-m64 ;;
-    esac
+    if target_if 'defined(__x86_64__)' clang; then
+        masmflags=-m64
+    fi
     argv_begin
     set -- $(preset_target_compiler) \
         -DCMAKE_BUILD_TYPE=Release \
@@ -1063,18 +1481,8 @@ stage_openmp() {
         -DLIBOMP_ASMFLAGS="$masmflags"
     argv_end
     cmake_stage openmp "$LLVM_SRC/runtimes" "$@"
-
-    # libomp installs into $sysroot/bin, which is on no DLL search path, so an
-    # -fopenmp binary exits 127 before main.  Same problem and same remedy as the
-    # asan DLL in stage_sanitizers.
-    mkdir -p -- "$PREFIX/bin"
-    for dll in "$sysroot"/bin/*.dll; do
-        test -f "$dll" || continue
-        base=${dll##*/}
-        rm -f -- "$PREFIX/bin/$base"
-        run ln -s -- "../$TARGET/bin/$base" "$PREFIX/bin/$base"
-        test -e "$PREFIX/bin/$base" || die "dangling link: $PREFIX/bin/$base"
-    done
+    # libomp.dll lands in $sysroot/bin, on no DLL search path; stage_links
+    # links it into $PREFIX/bin.
 }
 
 # Every LLDB_ENABLE_* defaults to Auto, so a build that can see /clang64 links
@@ -1154,43 +1562,87 @@ stage_lcov() {
     for i in lcov genhtml geninfo genpng gendesc llvm2lcov perl2lcov; do
         sed -e '1s|^#!.*|#!/usr/bin/env perl|' \
             -e 's|FindBin::RealBin/\.\./lib"|FindBin::RealBin/../lib/lcov"|' \
-            "$LCOV_SRC/bin/$i" > "$PREFIX/bin/$i"
-        chmod 755 -- "$PREFIX/bin/$i"
-        grep -q 'FindBin::RealBin/\.\./lib/lcov"' "$PREFIX/bin/$i" ||
+            "$LCOV_SRC/bin/$i" > "$PREFIX/bin/$i.new.$$"
+        chmod 755 -- "$PREFIX/bin/$i.new.$$"
+        grep -q 'FindBin::RealBin/\.\./lib/lcov"' "$PREFIX/bin/$i.new.$$" ||
             die "lcov: 'use lib' rewrite did not match in bin/$i"
+        mv -f -- "$PREFIX/bin/$i.new.$$" "$PREFIX/bin/$i"
     done
     for i in py2lcov xml2lcov xml2lcovutil.py; do
-        run install -m 755 -- "$LCOV_SRC/bin/$i" "$PREFIX/bin/$i"
+        install_new 755 "$LCOV_SRC/bin/$i" "$PREFIX/bin/$i"
     done
-    run install -m 644 -- "$LCOV_SRC/lib/lcovutil.pm" "$PREFIX/lib/lcov/lcovutil.pm"
-    run install -m 644 -- "$LCOV_SRC/lcovrc" "$PREFIX/etc/lcovrc"
+    install_new 644 "$LCOV_SRC/lcovrc" "$PREFIX/etc/lcovrc"
 
     # lcovutil.pm:115 assigns $VERSION from a backtick call to get_version.sh,
     # in the install directory, on every load.  That script is bash-only and
     # asks git describe, which a --depth 1 tag fetch cannot answer, so the
     # values come from $LCOV_COMMIT instead: an exact tag minus its v, and
-    # upstream's own fallback for the release word.
+    # upstream's own fallback for the release word.  fix.pl tells perl
+    # from the .pm suffix, so the temporary name keeps it.
+    i=$PREFIX/lib/lcov/lcovutil.new.$$.pm
+    run install -m 644 -- "$LCOV_SRC/lib/lcovutil.pm" "$i"
     run perl "$LCOV_SRC/bin/fix.pl" \
         --version "${LCOV_COMMIT#v}" --release beta \
-        --fixver --exec "$PREFIX/lib/lcov/lcovutil.pm"
-    grep -q '^our \$VERSION *= *"' "$PREFIX/lib/lcov/lcovutil.pm" ||
+        --fixver --exec "$i"
+    grep -q '^our \$VERSION *= *"' "$i" ||
         die "lcov: --fixver did not rewrite \$VERSION in lcovutil.pm"
+    mv -f -- "$i" "$PREFIX/lib/lcov/lcovutil.pm"
+}
+
+# install(1) to a temporary name, then a rename: a program running from the
+# prefix never sees a half-written file.  $1 mode, $2 source, $3 destination.
+install_new() {
+    run install -m "$1" -- "$2" "$3.new.$$"
+    mv -f -- "$3.new.$$" "$3"
+}
+
+# A host other than this machine.  CMAKE_SYSTEM_NAME turns on
+# CMAKE_CROSSCOMPILING, which makes LLVM build its tablegens in a NATIVE
+# sub-build (llvm/CMakeLists.txt:1016-1018, 1357-1360).  Cross mode gives that
+# build no compiler (CrossCompile.cmake:23-33), so it would take whatever cc
+# PATH finds; and Auto LLDB options there would link whatever they see.
+# $1 is the ';'-list of the sub-build's flags.
+preset_cross_host() {
+    test "$host_arch" != "$build_arch" || return 0
+    printf '%s\n' \
+        -DCMAKE_SYSTEM_NAME=Windows \
+        -DCMAKE_SYSTEM_PROCESSOR="$host_processor" \
+        -DCROSS_TOOLCHAIN_FLAGS_NATIVE="$1"
 }
 
 stage_stage3() {
-    log "stage3: final toolchain"
+    log "stage3: final toolchain for $TARGET, default target $default_target"
     resolve_resource_dirs
-    local cflags= ldflags=
+    local cflags= ldflags= host native= ncc ncxx f
     if test "$WITH_LIBXML2" = 1; then
         cflags=-DLIBXML_STATIC
         ldflags=-lbcrypt
     fi
+    # Explicit even when native: GetHostTriple.cmake:19-33 infers it from
+    # CMAKE_HOST_SYSTEM_PROCESSOR, which names the build machine.
+    host=$(normalize "$TARGET")
+    # Computed here: a die inside 'set -- $(...)' would not stop the script.
+    if test "$host_arch" != "$build_arch"; then
+        need "$bootstrap_cc" "$bootstrap_cxx"
+        ncc=$(compiler_path "$bootstrap_cc")
+        ncxx=$(compiler_path "$bootstrap_cxx")
+        native="-DCMAKE_C_COMPILER=$ncc;-DCMAKE_CXX_COMPILER=$ncxx"
+        for f in $(preset_no_autodeps) -DLLDB_ENABLE_PYTHON=OFF \
+                 -DLLDB_ENABLE_LUA=OFF -DLLDB_ENABLE_LIBEDIT=OFF \
+                 -DLLDB_ENABLE_CURSES=OFF -DLLDB_ENABLE_LZMA=OFF \
+                 -DLLDB_ENABLE_LIBXML2=OFF; do
+            native="$native;$f"
+        done
+    fi
     # No DEFAULT_SYSROOT: findClangRelativeSysroot (MinGW.cpp:475) probes
     # <clang-bin>/../<arch>-w64-mingw32, which is where stage2 installed.
     # Baking the path in would only make the prefix unmovable.
+    #
+    # LLD_DEFAULT_LD_LLD_IS_MINGW: ld.lld without -m runs the MinGW driver
+    # instead of the ELF one (DriverDispatcher.cpp:51-81).
     argv_begin
     set -- $(preset_no_autodeps; preset_no_dylib; preset_libxml2; preset_lldb; \
-             preset_static_link "$cflags" "$ldflags") \
+             preset_static_link "$cflags" "$ldflags"; preset_cross_host "$native") \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$PREFIX" \
         -DCMAKE_SYSROOT="$sysroot" \
@@ -1202,8 +1654,10 @@ stage_stage3() {
         -DCMAKE_C_COMPILER_TARGET="$TARGET" \
         -DCMAKE_CXX_COMPILER_TARGET="$TARGET" \
         -DLLVM_ENABLE_PROJECTS="$LLVM_PROJECTS" \
-        -DLLVM_TARGETS_TO_BUILD="$LLVM_TARGETS" \
-        -DLLVM_DEFAULT_TARGET_TRIPLE="$TARGET" \
+        -DLLVM_TARGETS_TO_BUILD="$stage3_backends" \
+        -DLLVM_DEFAULT_TARGET_TRIPLE="$default_target" \
+        -DLLVM_HOST_TRIPLE="$host" \
+        -DLLD_DEFAULT_LD_LLD_IS_MINGW=ON \
         -DLLVM_USE_LINKER=lld \
         -DLLVM_PARALLEL_LINK_JOBS="$LINK_JOBS" \
         -DLLVM_USE_SYMLINKS=ON \
@@ -1225,44 +1679,136 @@ oleaut32.dll shell32.dll version.dll ws2_32.dll dbghelp.dll psapi.dll
 iphlpapi.dll crypt32.dll secur32.dll bcrypt.dll rpcrt4.dll gdi32.dll
 comdlg32.dll winmm.dll imm32.dll setupapi.dll msvcrt.dll winhttp.dll"
 
-scan_imports() (
-    readobj=$1/bin/llvm-readobj$EXE
-    test -x "$readobj" || die "no llvm-readobj in $1/bin"
-    cd -- "$1/bin"
-    own=$(ls *.dll 2>/dev/null | tr 'A-Z' 'a-z' | tr '\n' ' ')
-    sys=$(printf '%s' "$SYSTEM_DLLS" | tr '\n' ' ')
-    bad=0
-    for f in *.exe *.dll; do
+# Inspection goes through stage1's tools, which run here even when the
+# prefix's do not.  Each helper dies itself; 'f || die' would turn set -e off
+# inside f.  llvm-readobj rejects '--', so no file name may start with '-'.
+
+# Dies naming every file among $3... that imports a DLL outside SYSTEM_DLLS,
+# api-ms-win-* and the space-separated list $2.  $1 names the files.
+check_imports() {
+    local what=$1 ok out bad
+    ok=" $(printf '%s %s' "$SYSTEM_DLLS" "$2" | tr 'A-Z\n' 'a-z ') "
+    shift 2
+    out=$("$stage1/bin/llvm-readobj$EXE" --coff-imports "$@") ||
+        die "llvm-readobj cannot read $what"
+    bad=$(printf '%s\n' "$out" | awk -v ok="$ok" '
+        /^File: / { f = substr($0, 7); next }
+        /^  Name: / {
+            n = substr($0, 9)
+            l = tolower(n)
+            if (l !~ /^api-ms-win-/ && !index(ok, " " l " "))
+                bad[f] = bad[f] " " n
+        }
+        END { for (f in bad) print "foreign import: " f ":" bad[f] }')
+    test -z "$bad" || die "$what is not self-contained:
+$bad"
+}
+
+# Dies unless every object in files $3..., archive members included, has PE
+# machine $1, the IMAGE_FILE_MACHINE_ suffix.  $2 names the files.
+check_machine() {
+    local want=$1 what=$2 out bad
+    shift 2
+    out=$("$stage1/bin/llvm-readobj$EXE" --file-headers "$@") ||
+        die "llvm-readobj cannot read $what"
+    out=$(printf '%s\n' "$out" | awk '
+        /^File: / { f = substr($0, 7) }
+        /^  Machine: IMAGE_FILE_MACHINE_/ {
+            m = $2
+            sub(/^IMAGE_FILE_MACHINE_/, "", m)
+            print m, f
+        }')
+    test -n "$out" || die "$what: llvm-readobj reports no machine"
+    bad=$(printf '%s\n' "$out" | awk -v w="$want" '$1 != w')
+    test -z "$bad" || die "$what: not $want:
+$bad"
+}
+
+# Every program in $PREFIX/bin imports only system DLLs and its neighbours,
+# and every real one runs on the host.
+scan_prefix_bin() {
+    local f own=
+    set --
+    for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll; do
         test -f "$f" || continue
-        foreign=
-        for d in $("$readobj" --coff-imports "$f" | sed -n 's/^  Name: //p' | sort -u); do
-            l=$(printf '%s' "$d" | tr 'A-Z' 'a-z')
-            case "$l" in api-ms-win-*) continue ;; esac
-            case " $sys " in *" $l "*) continue ;; esac
-            case " $own " in *" $l "*) continue ;; esac
-            foreign="$foreign $d"
-        done
-        if test -n "$foreign"; then
-            printf 'foreign import: %s:%s\n' "$f" "$foreign" >&2
-            bad=1
+        set -- "$@" "$f"
+        case $f in *.dll) own="$own ${f##*/}" ;; esac
+    done
+    test $# -gt 0 || die "no programs in $PREFIX/bin"
+    check_imports "$PREFIX/bin" "$own" "$@"
+    set --
+    for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll; do
+        if test -f "$f" && test ! -L "$f"; then
+            set -- "$@" "$f"
         fi
     done
-    test $bad -eq 0
-    echo \* > "$1/.rsync-exclude"
-)
+    check_machine "$host_machine" "$PREFIX/bin" "$@"
+    printf '*\n' > "$PREFIX/.rsync-exclude.new.$$"
+    mv -f -- "$PREFIX/.rsync-exclude.new.$$" "$PREFIX/.rsync-exclude"
+}
 
 # Bitcode members open with the BC magic, native COFF ones do not.  The member
 # has to be named: libunwind.a also holds two .S objects, which stay native
 # under -flto whatever the flags were and would answer the question wrong.
 # An upstream rename dies here rather than turning the check into a no-op.
 member_is_bitcode() {
-    local ar=$PREFIX/bin/llvm-ar$EXE m
-    m=$("$ar" t "$1" | grep -- "$2" | sed -n 1p) || die "$1 has no member matching $2"
+    local ar=$stage1/bin/llvm-ar$EXE list m
+    list=$("$ar" t "$1") || die "llvm-ar cannot read $1"
+    m=$(printf '%s\n' "$list" | grep -- "$2" | sed -n 1p) || :
+    test -n "$m" || die "$1 has no member matching $2"
     test "$("$ar" p "$1" "$m" | head -c 2)" = BC
 }
 
+# lld's emulation for triple $1, from the link line stage1's driver plans.
+lld_emulation() {
+    local f=$topdir/.emulation-probe.c out emu
+    mkdir -p -- "$topdir"
+    : > "$f"
+    out=$("$stage1/bin/clang$EXE" --no-default-config --target="$1" -### -fuse-ld=lld "$f" 2>&1) ||
+        die "stage1 cannot plan a link for $1"
+    rm -f -- "$f"
+    emu=$(printf '%s\n' "$out" | sed -n 's/.*"-m" "\([^"]*\)".*/\1/p')
+    test -n "$emu" || die "no -m on stage1's link line for $1"
+    printf '%s\n' "$emu"
+}
+
+# Runs $@ with only PATH, TMP and SYSTEMROOT set; stage_verify says why.
+clean_run() {
+    run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "$@"
+}
+
+# Runs ./$1.exe when $TARGET's programs run here, and dies unless it prints $2.
+expect() {
+    local out
+    test "$runs" = yes || return 0
+    out=$(clean_run "./$1.exe") || die "$1.exe died"
+    test "$out" = "$2" || die "$1.exe printed '$out', expected '$2'"
+}
+
+# The wrappers whose names start with $1 ($TARGET- or nothing) build for
+# $TARGET, and ld is ld.lld with the emulation.
+verify_wrappers() {
+    local p=$1 a b
+    clean_run "$u/bin/${p}c99$EXE" -c c99.c -o "${p}c99.o"
+    clean_run "$u/bin/${p}c11$EXE" -c c11.c -o "${p}c11.o"
+    clean_run "$u/bin/${p}as$EXE" a.s -o "${p}as.o"
+    check_machine "$t_machine" "${p}c99, ${p}c11 and ${p}as output" \
+        "${p}c99.o" "${p}c11.o" "${p}as.o"
+    # The MinGW driver prints its lld-link line to stderr under -###.
+    a=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+        "$u/bin/${p}ld$EXE" -### "${p}as.o" 2>&1 >/dev/null) || die "${p}ld -### failed"
+    b=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+        "$u/bin/ld.lld$EXE" -m "$emu" -### "${p}as.o" 2>&1 >/dev/null) ||
+        die "ld.lld -m $emu -### failed"
+    test "$a" = "$b" || die "${p}ld is not ld.lld -m $emu:
+$a"
+}
+
 stage_verify() {
-    local t=$builddir/verify rd u clean tmp built_lto a
+    local t=$builddir/verify rd u clean tmp built_lto a m n out lib owner norm \
+        runs bin_dlls emu sse x86 f builtins
+    log "verify: $TARGET"
+    resolve_resource_dirs
     # env -i so that neither msys2 nor an older prefix can satisfy an import
     # that the new toolchain should have satisfied itself. The native branch
     # needs DOS paths and ';', since a busybox driver cannot exec /d/... at all.
@@ -1278,14 +1824,18 @@ stage_verify() {
     esac
     tmp="TMP=$(winpath "$t")"
 
-    log "verify: imports"
-    scan_imports "$PREFIX" || die "$PREFIX is not self-contained"
+    log "verify: imports and machine of $PREFIX/bin"
+    scan_prefix_bin
 
-    log "verify: resource dir"
-    rd=$("$PREFIX/bin/clang$EXE" -print-resource-dir)
+    log "verify: builtins"
+    rd=$resource_dir
     test -d "$rd" || die "resource dir $rd does not exist"
-    test -f "$rd/lib/windows/libclang_rt.builtins-x86_64.a" ||
-        die "no builtins in $rd/lib/windows"
+    # Asked of stage1, which needs no sysroot to answer.  With no file there
+    # it prints the per-target layout path, which then fails the test.
+    builtins=$("$stage1/bin/clang$EXE" --no-default-config --target="$TARGET" \
+        -resource-dir="$rd" -rtlib=compiler-rt -print-libgcc-file-name) ||
+        die "stage1 cannot name $TARGET's builtins"
+    test -f "$builtins" || die "no $TARGET builtins in $rd: $builtins"
 
     log "verify: archive formats"
     if member_is_bitcode "$sysroot/lib/libunwind.a" Unwind-seh; then
@@ -1311,11 +1861,40 @@ stage_verify() {
     done
     # compiler-rt forces -fno-lto on itself (AddCompilerRT.cmake), so bitcode
     # here means the flag leaked in and every non-LTO link would break.
-    if member_is_bitcode "$rd/lib/windows/libclang_rt.builtins-x86_64.a" .; then
-        die "libclang_rt.builtins-x86_64.a is bitcode; non-LTO links will fail"
+    if member_is_bitcode "$builtins" .; then
+        die "$builtins is bitcode; non-LTO links will fail"
     fi
 
-    log "verify: compile and run"
+    if test "$prefix_runs" != yes; then
+        log "verify: $PREFIX/bin runs on $host_arch, not here; the remaining checks need a $host_arch machine"
+        return 0
+    fi
+    test -e "$PREFIX/bin/$TARGET-clang++$EXE" ||
+        die "no $TARGET-clang++ in $PREFIX/bin; run links"
+    # 2, no answer, runs them: what verify did before the probe existed.
+    machine_runs "$t_machine_value"
+    if test "$machine_rc" = 1; then
+        runs=no
+        log "verify: $t_machine programs do not run here; building them only"
+    else
+        runs=yes
+    fi
+    owner=$(owner_of "$TARGET")
+    norm=$(normalize "$TARGET")
+    emu=$(lld_emulation "$TARGET")
+    sse= x86=
+    if target_if 'defined(__SSE__)' "$stage1/bin/clang$EXE"; then
+        sse=1
+    fi
+    if target_if 'defined(__i386__) || defined(__x86_64__)' "$stage1/bin/clang$EXE"; then
+        x86=1
+    fi
+    bin_dlls=
+    for f in "$PREFIX"/bin/*.dll; do
+        test -f "$f" || continue
+        bin_dlls="$bin_dlls ${f##*/}"
+    done
+
     rm -rf -- "$t"
     mkdir -p -- "$t"
     # Exceptions, threads and iostreams, because a hello-world that only calls
@@ -1423,114 +2002,495 @@ int main()
     std::printf("%04x\n", t);
 }
 CXX
+    printf '#ifndef __cplusplus\n#error C, not C++\n#endif\n' > "$t/cxx.c"
+    printf '#if __STDC_VERSION__ != 199901L\n#error not C99\n#endif\nint x;\n' > "$t/c99.c"
+    printf '#if __STDC_VERSION__ != 201112L\n#error not C11\n#endif\nint x;\n' > "$t/c11.c"
+    printf 'l:\n' > "$t/a.s"
+    printf '1 VERSIONINFO\nBEGIN\nEND\n' > "$t/t.rc"
+    printf 'LIBRARY t.dll\nEXPORTS\nfoo\n' > "$t/t.def"
+    # -p alone writes no header (widl.c:597-600).
+    cat > "$t/x.idl" <<'IDL'
+import "unknwn.idl";
+[object, uuid(6b0b5b32-0f2e-4e4e-9a7b-3c6c2b1f0a01)]
+interface IFoo : IUnknown { HRESULT Bar([in] int x); }
+IDL
+    cat > "$t/l.idl" <<'IDL'
+[uuid(6b0b5b32-0f2e-4e4e-9a7b-3c6c2b1f0a02)]
+library L { importlib("stdole2.tlb"); }
+IDL
+
     (cd -- "$t"
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-         "$u/bin/clang++$EXE" -std=c++20 -O2 t.cpp -o t.exe
-     test "$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./t.exe)" = "ok 12 negative" ||
-         die "the test program did not produce the expected output"
+     # A name prefix selects the target only for a registered backend
+     # (ToolChain.cpp:671-673), and only on a driver suffix.
+     log "verify: driver names"
+     set --
+     for n in cc c++ gcc g++ clang clang++; do
+         set -- "$@" "$TARGET-$n"
+         if test "$owner" = yes; then
+             set -- "$@" "$n"
+         fi
+     done
+     for n in "$@"; do
+         out=$(clean_run "$u/bin/$n$EXE" -print-target-triple) || die "$n does not run"
+         test "$out" = "$norm" || die "$n targets $out, not $norm"
+         case $n in
+             *++) clean_run "$u/bin/$n$EXE" -fsyntax-only cxx.c || die "$n compiled cxx.c as C" ;;
+         esac
+     done
+
+     log "verify: binutils names"
+     out=$(clean_run "$u/bin/$TARGET-windres$EXE" -### t.rc t-rc.o) ||
+         die "$TARGET-windres -### failed"
+     case $out in
+         *'"-target" "'"$TARGET"'"'*) ;;
+         *) die "$TARGET-windres does not preprocess for $TARGET: $out" ;;
+     esac
+     clean_run "$u/bin/$TARGET-dlltool$EXE" -d t.def -l t-def.a
+     check_machine "$t_machine" "$TARGET-dlltool output" t-def.a
+
+     if test -e "$PREFIX/bin/widl$EXE"; then
+         log "verify: $TARGET-widl"
+         test -e "$PREFIX/bin/$TARGET-widl$EXE" || die "no $TARGET-widl in $PREFIX/bin; run links"
+         clean_run "$u/bin/$TARGET-widl$EXE" -h -p x.idl
+         clean_run "$u/bin/$TARGET-widl$EXE" -t l.idl
+         for f in x.h x_p.c l.tlb; do
+             test -f "$f" || die "$TARGET-widl wrote no $f"
+         done
+         # The proxy #errors under the wrong pointer size (proxy.c:937-938).
+         # rpc.h:28-36 defines __RPC_WIN64__ for x86_64 and ia64 only, so on
+         # ARM the check would fail for the right proxy.
+         if test -n "$x86"; then
+             clean_run "$u/bin/$TARGET-clang$EXE" -c x_p.c -o x_p.o
+         fi
+     else
+         log "verify: no widl in $PREFIX/bin; run tools"
+     fi
+
+     log "verify: wrappers"
+     verify_wrappers "$TARGET-"
+     if test "$owner" = yes; then
+         verify_wrappers ""
+     fi
+
+     log "verify: test programs"
+     clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 t.cpp -o t.exe
+     expect t "ok 12 negative"
+     clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 \
+         --ld-path="$u/bin/$TARGET-ld$EXE" t.cpp -o t-ld.exe
+     expect t-ld "ok 12 negative"
+     if test "$owner" = yes; then
+         clean_run "$u/bin/clang++$EXE" -std=c++20 -O2 t.cpp -o t-bare.exe
+         expect t-bare "ok 12 negative"
+     fi
 
      # Run whether or not the toolchain itself was built with LTO: what is
      # under test is user code merged with runtime bitcode, which is the only
      # configuration where a nounwind leaking out of libunwind would show up.
-     for lto in -flto=full -flto=thin; do
-         run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-             "$u/bin/clang++$EXE" -std=c++20 -O2 "$lto" t.cpp -o t-lto.exe
-         out=$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./t-lto.exe) ||
-             die "the test program died under $lto"
-         test "$out" = "ok 12 negative" || die "wrong output under $lto: $out"
+     for lto in full thin; do
+         clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 -flto=$lto t.cpp -o t-lto-$lto.exe
+         expect t-lto-$lto "ok 12 negative"
      done
 
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-         "$u/bin/clang++$EXE" -std=c++20 -O2 -municode tw.cpp -o tw.exe
-     test "$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./tw.exe)" = "ok negative" ||
-         die "the -municode test program did not produce the expected output"
+     clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 -municode tw.cpp -o tw.exe
+     expect tw "ok negative"
 
      # -mno-daz-ftz shows the thread copies its creator rather than forcing
      # the bits on.
-     for daz in '' -mno-daz-ftz; do
-         run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-             "$u/bin/clang$EXE" -O2 -pthread $daz f.c -o f.exe
-         run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-             "$u/bin/clang++$EXE" -std=c++20 -O2 $daz tf.cpp -o tf.exe
-         for x in f:winpthreads tf:libcxx; do
-             out=$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "./${x%%:*}.exe") ||
-                 die "${x%%:*}.exe died"
-             case "$daz,$out" in
-                 ',8040 8040'|'-mno-daz-ftz,0000 0000') ;;
-                 ,0000*) die "main runs without FTZ and DAZ; run the config stage" ;;
-                 *) die "${x%%:*}.exe${daz:+ $daz}: MXCSR & 0x8040 is $out in main and thread; run ${x#*:}" ;;
-             esac
+     if test -n "$sse"; then
+         for daz in '' -mno-daz-ftz; do
+             clean_run "$u/bin/$TARGET-clang$EXE" -O2 -pthread $daz f.c -o f$daz.exe
+             clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 $daz tf.cpp -o tf$daz.exe
+             test "$runs" = yes || continue
+             for x in f:winpthreads tf:libcxx; do
+                 out=$(clean_run "./${x%%:*}$daz.exe") || die "${x%%:*}$daz.exe died"
+                 case "$daz,$out" in
+                     ',8040 8040'|'-mno-daz-ftz,0000 0000') ;;
+                     ,0000*) die "main runs without FTZ and DAZ; run the config stage" ;;
+                     *) die "${x%%:*}.exe${daz:+ $daz}: MXCSR & 0x8040 is $out in main and thread; run ${x#*:}" ;;
+                 esac
+             done
          done
-     done
+     else
+         log "verify: no MXCSR checks; $TARGET has no SSE"
+     fi
 
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-         "$u/bin/clang++$EXE" -std=c++20 -O2 cw.cpp -o cw.exe
-     out=$(run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./cw.exe) ||
-         die "cw.exe died"
-     test "$out" = 007f ||
-         die "a std::thread starts at x87 control word $out, expected 007f; run libcxx"
+     if test -n "$x86"; then
+         clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O2 cw.cpp -o cw.exe
+         if test "$runs" = yes; then
+             out=$(clean_run ./cw.exe) || die "cw.exe died"
+             test "$out" = 007f ||
+                 die "a std::thread starts at x87 control word $out, expected 007f; run libcxx"
+         fi
+     fi
 
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-         "$u/bin/clang++$EXE" -std=c++20 -g -fsanitize=address,undefined t.cpp -o t-asan.exe
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' ./t-asan.exe
+     # The MinGW driver adds Address for every arch (MinGW.cpp:648-656), so
+     # only the table knows which have the runtime.
+     if test "$t_asan" = yes; then
+         out=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+             "$u/bin/$TARGET-clang++$EXE" -fsanitize=address -### t.cpp 2>&1) ||
+             die "$TARGET-clang++ -fsanitize=address -### failed"
+         lib=$(printf '%s\n' "$out" |
+             sed -n 's/.*"\([^"]*asan_dynamic-[^"/]*\.dll\.a\)".*/\1/p' | sed -n 1p)
+         test -n "$lib" || die "no asan_dynamic import library on the $TARGET asan link line"
+         test -f "$lib" || die "missing $lib; run sanitizers"
+         lib=${lib##*/}
+         test -e "$PREFIX/bin/${lib%.a}" ||
+             die "$PREFIX/bin/${lib%.a} does not resolve; run sanitizers"
+         clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -g -fsanitize=address,undefined \
+             t.cpp -o t-asan.exe
+         expect t-asan "ok 12 negative"
+     else
+         log "verify: no asan; compiler-rt builds it for x86 only on Windows"
+     fi
 
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-         "$u/bin/clang++$EXE" -std=c++20 -O1 -fprofile-instr-generate -fcoverage-mapping \
+     clean_run "$u/bin/$TARGET-clang++$EXE" -std=c++20 -O1 -fprofile-instr-generate -fcoverage-mapping \
          t.cpp -o t-cov.exe
-     run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' LLVM_PROFILE_FILE=t.profraw ./t-cov.exe
-     test -f t.profraw || die "no profile written")
+     if test "$runs" = yes; then
+         clean_run LLVM_PROFILE_FILE=t.profraw ./t-cov.exe
+         test -f t.profraw || die "no profile written"
+     fi
+
+     # Bare clang with the width flag of $TARGET: MinGW::fixTripleArch
+     # (MinGW.cpp:893-916) takes the arch from the sysroots present, and a
+     # user's i386-w64-mingw32-gcc on PATH would change it, hence env -i.
+     # It must reach $TARGET when the backend is the default triple's.
+     if target_if '__SIZEOF_POINTER__ == 4' "$stage1/bin/clang$EXE"; then
+         m=-m32
+     else
+         m=-m64
+     fi
+     out=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
+         "$u/bin/clang$EXE" $m -print-target-triple) || die "clang $m does not run"
+     n=$(normalize "$prefix_default")
+     if test "$out" = "$norm" && test "$out" != "$n"; then
+         log "verify: clang $m"
+         clean_run "$u/bin/clang++$EXE" $m -std=c++20 -O2 t.cpp -o t-m.exe
+         expect t-m "ok 12 negative"
+     elif test "$out" != "$n"; then
+         target_row "${prefix_default%%-*}"
+         test "$row_backend" != "$t_backend" || die "clang $m targets $out, not $norm"
+         log "verify: clang $m targets $out, so it says nothing about $TARGET"
+     fi
+
+     log "verify: machine and imports of the test programs"
+     check_machine "$t_machine" "$TARGET test programs" *.exe
+     check_imports "$TARGET test programs" "$bin_dlls" *.exe)
 }
 
-
-# One link, target named relative to $PREFIX/bin so the prefix stays movable.
-# ln rather than cmake -E create_symlink, for the reason stage_sanitizers gives.
+# One link $1 in $3 (default $PREFIX/bin) to $2, named relative to it so the
+# prefix stays movable.  ln rather than cmake -E create_symlink, for the
+# reason stage_sanitizers gives.  A link that already says $2 is left alone,
+# any other replaced by a rename, so the name never goes missing.  busybox's
+# readlink may print backslashes, so there a $2 holding / is relinked on
+# every run.
 bin_link() {
     local d=${3:-$PREFIX/bin}
     test -e "$d/$2" || die "cannot link $1: $d/$2 is missing"
-    if test -f "$d/$1" && test ! -L "$d/$1"; then
+    if test -e "$d/$1" && test ! -L "$d/$1"; then
         die "$d/$1 is a real file; refusing to replace it with a link"
     fi
-    rm -f -- "$d/$1"
-    run ln -s -- "$2" "$d/$1"
+    if test -L "$d/$1" && test "$(readlink -- "$d/$1")" = "$2"; then
+        return 0
+    fi
+    rm -f -- "$d/$1.new"
+    run ln -s -- "$2" "$d/$1.new"
+    mv -f -- "$d/$1.new" "$d/$1"
     test -e "$d/$1" || die "dangling link: $d/$1"
 }
 
-stage_links() {
-    log "stage3: driver and binutils aliases"
-    # clang reads its own argv[0]: a name ending in c++, g++ or clang++ selects
-    # C++, and a <triple>- prefix selects the target.  llvm-mingw compiles
-    # wrappers/clang-target-wrapper.c to do this; with LLVM_DEFAULT_TARGET_TRIPLE
-    # already baked into stage3 a plain symlink is enough, verified for both the
-    # prefixed and the bare names.
-    #
-    # LLVM installs clang, clang++, clang-cl and clang-cpp itself.  Everything
-    # here is a name it does not know about.
-    local n p
-    test -x "$PREFIX/bin/clang$EXE" || die "no clang in $PREFIX/bin; run stage3 first"
+# Dies unless the prefix's clang has a backend for triple $1: clang honours a
+# name prefix only for a registered backend (ToolChain.cpp:671-673), and
+# would otherwise compile $1's names for its default target.
+check_prefix_backend() {
+    local f=$topdir/.backend-probe be out
+    target_row "$1"
+    be=$row_backend
+    if test "$prefix_runs" = yes; then
+        mkdir -p -- "$topdir"
+        : > "$f.c"
+        if ! "$PREFIX/bin/clang$EXE" --no-default-config --target="$1" \
+                -S "$f.c" -o "$f.s" 2>/dev/null; then
+            die "$PREFIX/bin/clang$EXE has no $be backend; add ${1%%-*} to --target and stage3 to the stages"
+        fi
+        rm -f -- "$f.c" "$f.s"
+    else
+        out=$(stage3_record LLVM_TARGETS_TO_BUILD)
+        case ";$out;" in
+            *";$be;"*) ;;
+            *) die "$PREFIX/bin/clang$EXE was built without $be; add ${1%%-*} to --target and stage3 to the stages" ;;
+        esac
+    fi
+}
 
-    for n in cc c99 c11 c++ gcc g++ as; do
-        bin_link "$n$EXE" "clang$EXE"
+# Grepped for in the exe, so a narrow string: an L"" literal is UTF-16.
+wrapper_marker="cross-llvm wrapper"
+
+# Runs the program TOOL, from the wrapper's own directory, with FLAGS between
+# argv[0] and the caller's arguments.  The caller's command line goes through
+# byte for byte and is never re-quoted.  LD_EMULATION makes FLAGS "-m <it>",
+# dropped when an argument is exactly -m: lld picks its driver from the first
+# separate -m (DriverDispatcher.cpp:50-55), so ld -m elf_x86_64 still links
+# ELF.  WIDL_INCLUDE, relative to the wrapper's directory, goes after the
+# caller's arguments as -I and -L: widl adds its own directories after every
+# -I (widl.c:703-718) and takes options after file names.
+write_wrapper_source() {
+    cat > "$1" <<C
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+__attribute__((used)) static const char marker[] = "$wrapper_marker";
+
+/* Ctrl-C and Ctrl-Break reach the child through the console; the wrapper
+   outlives it to return its exit code.  Never SetConsoleCtrlHandler(NULL,
+   TRUE): children inherit that ignore flag. */
+static BOOL WINAPI outlive_child(DWORD type)
+{
+    return type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT;
+}
+
+/* The command line after argv[0], cut where the UCRT ends argv[0]: every
+   quote toggles, and the first space or tab outside quotes ends it
+   (ucrt/startup/argv_parsing.cpp:122-146). */
+static const wchar_t *after_argv0(const wchar_t *p)
+{
+    int quoted = 0;
+    for (; *p; p++) {
+        if (*p == L'"')
+            quoted = !quoted;
+        else if (!quoted && (*p == L' ' || *p == L'\t'))
+            break;
+    }
+    return p;
+}
+
+static wchar_t *concat(const wchar_t *const *parts)
+{
+    size_t n = 1, i;
+    wchar_t *s;
+    for (i = 0; parts[i]; i++)
+        n += wcslen(parts[i]);
+    s = malloc(n * sizeof *s);
+    if (!s)
+        exit(127);
+    *s = 0;
+    for (i = 0; parts[i]; i++)
+        wcscat(s, parts[i]);
+    return s;
+}
+
+int main(int argc, char **argv)
+{
+    static wchar_t dir[32768];
+    DWORD n = GetModuleFileNameW(NULL, dir, 32768), code = 127;
+    wchar_t *slash, *tool, *cmd, *p;
+    const wchar_t *flags;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+    HANDLE job;
+    int i;
+
+    if (n == 0 || n >= 32768 || !(slash = wcsrchr(dir, L'\\\\'))) {
+        fprintf(stderr, "%s: cannot find its own directory\n", argv[0]);
+        return 127;
+    }
+    slash[1] = 0;
+    {
+        const wchar_t *parts[] = { dir, TOOL, NULL };
+        tool = concat(parts);
+    }
+#ifdef LD_EMULATION
+    flags = L" -m " LD_EMULATION;
+    for (i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-m"))
+            flags = L"";
+#else
+    (void)argc;
+    (void)i;
+    flags = FLAGS;
+#endif
+    {
+        const wchar_t *parts[] = { L"\"", tool, L"\"", flags,
+                                   after_argv0(GetCommandLineW()), NULL };
+        cmd = concat(parts);
+    }
+#ifdef WIDL_INCLUDE
+    {
+        /* Forward slashes, as widl spells the include dir it derives from
+           its own path (tools.h:792-795). */
+        const wchar_t *parts[] = { dir, WIDL_INCLUDE, NULL };
+        wchar_t *inc = concat(parts);
+        for (p = inc; *p; p++)
+            if (*p == L'\\\\')
+                *p = L'/';
+        {
+            const wchar_t *more[] = { cmd, L" -I \"", inc, L"\" -L \"", inc, L"\"", NULL };
+            cmd = concat(more);
+        }
+    }
+#else
+    (void)p;
+#endif
+
+    SetConsoleCtrlHandler(outlive_child, TRUE);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    /* Suspended until it is in a job that dies with the wrapper, so killing
+       the wrapper, as a build tool does on a timeout, kills the child too. */
+    if (!CreateProcessW(tool, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL,
+                        NULL, &si, &pi)) {
+        fprintf(stderr, "%s: cannot run %ls: error %lu\n", argv[0], tool,
+                GetLastError());
+        return 127;
+    }
+    job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        memset(&li, 0, sizeof li);
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                     &li, sizeof li) ||
+            !AssignProcessToJobObject(job, pi.hProcess))
+            CloseHandle(job);
+    }
+    ResumeThread(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    return (int)code;
+}
+C
+}
+
+# Wrapper exe $1 in $PREFIX/bin running $2 from that directory; $3 holds the
+# header's other #defines.  Replaces only a link, a missing name or an earlier
+# wrapper.  An unchanged build leaves the old file in place, so a running
+# wrapper is never renamed over.
+make_wrapper() {
+    local name=$1 tool=$2 d=$PREFIX/bin w=$builddir/wrappers h
+    h=$w/${name%"$EXE"}.h
+    if test -e "$d/$name" && test ! -L "$d/$name" &&
+            ! grep -qF -- "$wrapper_marker" "$d/$name"; then
+        die "$d/$name is no wrapper of $self; refusing to replace it"
+    fi
+    printf '#define TOOL L"%s"\n%s\n' "$tool" "$3" > "$h"
+    # stage1 with the host's sysroot named: $PREFIX/bin/clang may not run
+    # here, and without --target it builds for the default target.  lld's
+    # MinGW driver writes no timestamp only when told (MinGW/Driver.cpp:403),
+    # and the comparison below needs identical builds.
+    run "$stage1/bin/clang$EXE" --no-default-config --target="$host_triple" \
+        --sysroot="$PREFIX/$host_triple" -O2 -Wl,--no-insert-timestamp \
+        -include "$h" "$w/wrapper.c" -o "$d/$name.new"
+    if test -f "$d/$name" && test ! -L "$d/$name" && cmp -s -- "$d/$name.new" "$d/$name"; then
+        rm -f -- "$d/$name.new"
+    else
+        mv -f -- "$d/$name.new" "$d/$name"
+    fi
+    # ccache's compiler_check=mtime stats the wrapper, not what it runs.
+    touch -r "$d/$tool" -- "$d/$name" || log "links: cannot give $name the mtime of $tool"
+}
+
+stage_links() {
+    local n p owner emu real dll d=$PREFIX/bin
+    log "stage3: names for $TARGET"
+    test -x "$d/clang$EXE" || die "no clang in $d; run stage3 first"
+    check_prefix_backend "$TARGET"
+    owner=$(owner_of "$TARGET")
+    # Only the default target's run gets the unprefixed names; the others'
+    # would make them compile for another target.
+    if test "$owner" = no; then
+        log "links: $TARGET is not $d/clang's default target, so the unprefixed names stay as they are"
+    fi
+
+    # clang reads its own argv[0]: a name ending in a driver suffix, cc, c++,
+    # gcc, g++, clang or clang++, selects C or C++, and a <triple>- prefix in
+    # front of one selects the target (ToolChain.cpp:575-592).  So these are
+    # links.  c99, c11 and as carry no suffix and get wrappers below.
+    #
+    # LLVM installs clang, clang++, clang-cl and clang-cpp itself.
+    for n in cc c++ gcc g++ clang clang++; do
         bin_link "$TARGET-$n$EXE" "clang$EXE"
     done
-    bin_link "$TARGET-clang$EXE" "clang$EXE"
-    bin_link "$TARGET-clang++$EXE" "clang$EXE"
+    if test "$owner" = yes; then
+        for n in cc c++ gcc g++; do
+            bin_link "$n$EXE" "clang$EXE"
+        done
+    fi
     bin_link "$TARGET-clang-scan-deps$EXE" "clang-scan-deps$EXE"
 
     # GNU binutils names.  llvm-ar reads argv[0] and acts as ranlib when called
     # through the ranlib name, so each alias points at its own llvm-* tool
-    # rather than at one dispatcher.
+    # rather than at one dispatcher.  llvm-windres and llvm-dlltool read the
+    # target from a name prefix (llvm-rc.cpp:422-436, DlltoolDriver.cpp:109-119);
+    # the others need none.
     for p in addr2line:llvm-addr2line ar:llvm-ar c++filt:llvm-cxxfilt \
              dlltool:llvm-dlltool nm:llvm-nm objcopy:llvm-objcopy \
              objdump:llvm-objdump ranlib:llvm-ranlib readelf:llvm-readelf \
              size:llvm-size strings:llvm-strings strip:llvm-strip \
-             windres:llvm-windres ld:ld.lld; do
-        bin_link "${p%%:*}$EXE" "${p#*:}$EXE"
+             windres:llvm-windres; do
         bin_link "$TARGET-${p%%:*}$EXE" "${p#*:}$EXE"
+        if test "$owner" = yes; then
+            bin_link "${p%%:*}$EXE" "${p#*:}$EXE"
+        fi
     done
     # Some build systems look for the tool under its llvm- name with the target
     # prefix in front.
     bin_link "$TARGET-llvm-ar$EXE" "llvm-ar$EXE"
     bin_link "$TARGET-llvm-ranlib$EXE" "llvm-ranlib$EXE"
+
+    # Wrapper exes where no name can say it.  ld.lld without -m runs the ELF
+    # driver unless stage3 had LLD_DEFAULT_LD_LLD_IS_MINGW, and even then
+    # takes the machine from the first input (MinGW/Driver.cpp:447-464); c99
+    # and c11 need -std; as needs -c -x assembler.  Exes, because make, cmake
+    # and ninja run them without a shell.
+    mkdir -p -- "$builddir/wrappers"
+    write_wrapper_source "$builddir/wrappers/wrapper.c"
+    emu=$(lld_emulation "$TARGET")
+    make_wrapper "$TARGET-c99$EXE" "clang$EXE" "#define FLAGS L\" --target=$TARGET -std=c99\""
+    make_wrapper "$TARGET-c11$EXE" "clang$EXE" "#define FLAGS L\" --target=$TARGET -std=c11\""
+    make_wrapper "$TARGET-as$EXE" "clang$EXE" "#define FLAGS L\" --target=$TARGET -c -x assembler\""
+    make_wrapper "$TARGET-ld$EXE" "ld.lld$EXE" "#define LD_EMULATION L\"$emu\""
+    if test "$owner" = yes; then
+        make_wrapper "c99$EXE" "clang$EXE" '#define FLAGS L" -std=c99"'
+        make_wrapper "c11$EXE" "clang$EXE" '#define FLAGS L" -std=c11"'
+        make_wrapper "as$EXE" "clang$EXE" '#define FLAGS L" -c -x assembler"'
+        make_wrapper "ld$EXE" "ld.lld$EXE" "#define LD_EMULATION L\"$emu\""
+    fi
+
+    # tools builds one widl, for the default target; it takes its target from
+    # argv[0] (widl.c:699), and a later -b wins (545-547).  --nostdinc drops
+    # the default target's include dir, and with it the typelib search in
+    # widl's libdir (widl.c:673-684), which -L restores.  A user's own
+    # --nostdinc still gets the sysroot -I.
+    if test -e "$d/$TARGET-widl$EXE" && test ! -L "$d/$TARGET-widl$EXE" &&
+            ! grep -qF -- "$wrapper_marker" "$d/$TARGET-widl$EXE"; then
+        :
+    elif test -e "$d/widl$EXE"; then
+        real=widl$EXE
+        if test -L "$d/widl$EXE"; then
+            real=$(readlink -- "$d/widl$EXE")
+        fi
+        case $real in
+            */*|*\\*) die "$d/widl$EXE links outside $d: $real" ;;
+        esac
+        make_wrapper "$TARGET-widl$EXE" "$real" "#define FLAGS L\" -b $TARGET --nostdinc\"
+#define WIDL_INCLUDE L\"../$TARGET/include\""
+    else
+        log "links: no widl in $d, so no $TARGET-widl; run tools"
+    fi
+
+    # libomp.dll and the like land in $sysroot/bin, on no DLL search path, so
+    # an -fopenmp program exits 127 before main.  The names carry no arch, so
+    # they go to the default target, as the sanitizer DLLs' do not need to.
+    for dll in "$sysroot"/bin/*.dll; do
+        test -f "$dll" || continue
+        if test "$owner" = yes; then
+            bin_link "${dll##*/}" "../$TARGET/bin/${dll##*/}"
+        else
+            log "links: $TARGET programs using ${dll##*/} need $sysroot/bin ahead of $d on PATH"
+        fi
+    done
 }
 
 # No CMake option sets the default denormal mode, and the MinGW driver's is
@@ -1539,10 +2499,18 @@ stage_links() {
 # given there still override it.  --no-default-config skips the file, and so
 # does a <triple>-<driver>.cfg for that driver.  The name is the normalized
 # triple, whichever spelling --target used.
+#
+# Only for targets with SSE: without MXCSR there is no FTZ/DAZ to set, and
+# preserve-sign with the hardware still IEEE would let constant folding
+# disagree with the program at run time.
 stage_config() {
-    log "stage3: clang config files"
+    log "stage3: clang config file for $TARGET"
     local d=$PREFIX/bin cfg
     test -x "$d/clang$EXE" || die "no clang in $d; run stage3 first"
+    if ! target_if 'defined(__SSE__)' clang; then
+        log "config: $TARGET has no MXCSR; its floating point stays IEEE"
+        return 0
+    fi
     test -f "$sysroot/lib/crtfastmath.o" ||
         die "no crtfastmath.o, so -mdaz-ftz would do nothing; run crt first"
     # An LTO link does not inline an IEEE function into a preserve-sign caller.
@@ -1553,37 +2521,143 @@ stage_config() {
         *) die "libc++ was built without -fdenormal-fp-math=dynamic; run libcxx first" ;;
     esac
 
-    printf '%s\n' -fdenormal-fp-math=preserve-sign -mdaz-ftz > "$d/math-defaults.cfg"
-    cfg=$d/$("$d/clang$EXE" --target="$TARGET" -print-target-triple).cfg
+    printf '%s\n' -fdenormal-fp-math=preserve-sign -mdaz-ftz > "$d/math-defaults.cfg.new.$$"
+    mv -f -- "$d/math-defaults.cfg.new.$$" "$d/math-defaults.cfg"
+    cfg=$d/$(normalize "$TARGET").cfg
     # Prepended, so that options already in the file override it.
     if ! grep -qxF @math-defaults.cfg "$cfg" 2>/dev/null; then
-        printf '%s\n' @math-defaults.cfg > "$cfg.new"
+        printf '%s\n' @math-defaults.cfg > "$cfg.new.$$"
         if test -f "$cfg"; then
-            cat -- "$cfg" >> "$cfg.new"
+            cat -- "$cfg" >> "$cfg.new.$$"
         fi
-        mv -f -- "$cfg.new" "$cfg"
+        mv -f -- "$cfg.new.$$" "$cfg"
     fi
 }
+
+# A stage3 without a backend that an existing sysroot uses would leave that
+# target's names compiling for the default target.
+check_backend_drop() {
+    local a al be rest c
+    while IFS=' ' read -r a al be rest; do
+        c=$PREFIX/bin/$a-w64-mingw32-clang$EXE
+        test -d "$PREFIX/$a-w64-mingw32" || continue
+        test -e "$c" || test -L "$c" || continue
+        case ";$stage3_backends;" in
+            *";$be;"*) ;;
+            *) die "stage3 would drop $be, which $PREFIX/$a-w64-mingw32 needs; add $a to --target, or delete that sysroot to drop it on purpose" ;;
+        esac
+    done <<EOF
+$(target_table)
+EOF
+}
+
 ##### dispatch ###############################################################
 
-if test $# -eq 0; then
+# Requested stages run in $stages order, each once: stage1 once, the host
+# stages once for --host, every other stage once per --target, in list order.
+HOST_STAGES="tools libxml2 lcov stage3"
+stages_given=
+if test $# -gt 0; then
+    stages_given=1
+else
     set -- $stages
 fi
+requested=
 for s in "$@"; do
     case " $stages " in
         *" $s "*) ;;
         *) die "unknown stage $s; known: $stages" ;;
     esac
+    requested="$requested $s"
+done
+requested="$requested "
+
+requested() {
+    case $requested in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# A run for another target than the prefix's default would rebuild the host
+# programs with that target as clang's default, so the full stage list skips
+# them; naming them still runs them.
+if test -z "$stages_given" && test -n "$prefix_default" &&
+        test "$prefix_default" != "$default_target"; then
+    log "$default_target is not $PREFIX's default target ($prefix_default); skipping $HOST_STAGES"
+    opt_v=
+    for s in $requested; do
+        case " $HOST_STAGES " in
+            *" $s "*) ;;
+            *) opt_v="$opt_v $s" ;;
+        esac
+    done
+    requested="$opt_v "
+    unset opt_v
+fi
+
+stage3_requested= host_stages_requested= needs_cfg=
+if requested stage3; then
+    stage3_requested=1
+fi
+for s in $requested; do
+    case $s in
+        tools|libxml2|stage3) host_stages_requested=1 ;;
+    esac
+    case $s in
+        stage1|headers|lcov|links|config|verify) ;;
+        *) needs_cfg=1 ;;
+    esac
 done
 
+# Checked before any stage, not when tools or stage3 trips over it.
+if test -n "$host_stages_requested" && test ! -f "$PREFIX/$host_triple/lib/libc++.a"; then
+    case " $targets " in
+        *" $host_triple "*) ;;
+        *) die "$PREFIX/$host_triple has no libc++.a for the host programs; add $host_arch to --target" ;;
+    esac
+    requested libcxx || die "$PREFIX/$host_triple has no libc++.a for the host programs; add libcxx to the stages"
+fi
+if test -n "$stage3_requested"; then
+    check_backend_drop
+elif test -f "$PREFIX/bin/clang$EXE"; then
+    if requested links || requested config || requested verify; then
+        for t in $targets; do
+            check_prefix_backend "$t"
+        done
+    fi
+fi
+# A run that rebuilds stage1 must not probe the old one.
+if ! requested stage1 && test -n "$needs_cfg" && test -x "$stage1/bin/clang$EXE"; then
+    stage1_cfgs
+fi
+
 log "prefix  $PREFIX"
-log "sysroot $sysroot"
+log "host    $host_triple"
+log "targets $targets"
 log "stage1  $stage1"
-log "build   $builddir"
 log "llvm    $LLVM_SRC, $LLVM_VERSION"
 
-for s in "$@"; do
-    "stage_$s"
+for s in $stages; do
+    requested "$s" || continue
+    case $s in
+        stage1)
+            stage_stage1
+            stage1_cfgs ;;
+        tools|libxml2|lcov|stage3)
+            use_target "$host_triple"
+            log "$s: host $TARGET, sysroot $sysroot, build $builddir"
+            "stage_$s"
+            if test "$s" = stage3; then
+                refresh_prefix
+            fi ;;
+        *)
+            for t in $targets; do
+                use_target "$t"
+                log "$s: $TARGET, sysroot $sysroot, build $builddir"
+                "stage_$s"
+            done ;;
+    esac
 done
 
 log "done"
