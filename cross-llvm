@@ -2091,7 +2091,10 @@ stage_openmp() {
 }
 
 # Every LLDB_ENABLE_* defaults to Auto, so a build that can see /clang64 links
-# liblldb against its DLLs and the prefix stops being relocatable.
+# liblldb against its DLLs and the prefix stops being relocatable.  Off a
+# mingw host the same library becomes a NEEDED that scan_prefix_bin rejects.
+# Tree-sitter highlights only Rust and Swift source
+# (Plugins/Highlighter/TreeSitter); C and C++ go through clang's highlighter.
 #
 # Python's values come from python_values.  Python3_EXECUTABLE is the build
 # Python because LLVM's own find_package(Python3) takes the version from it,
@@ -2133,6 +2136,7 @@ preset_lldb() {
         -DLLDB_ENABLE_LIBEDIT=OFF \
         -DLLDB_ENABLE_CURSES=OFF \
         -DLLDB_ENABLE_LZMA=OFF \
+        -DLLDB_ENABLE_TREESITTER=OFF \
         -DLLDB_INCLUDE_TESTS=OFF
 }
 # Emitted only when libxml2 was built. Must follow preset_no_autodeps, which
