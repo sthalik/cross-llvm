@@ -1812,13 +1812,14 @@ preset_hostrt() {
 # libc++abi and libc++ for triple $1, built in directory $2 under the name
 # $3, installed into $4, compiled with flags $5.
 hostrt_libcxx() {
-    local n=$1 builddir=$2 name=$3 prefix=$4 flags=$5
+    local n=$1 builddir=$2 name=$3 prefix=$4 asmflags=$5 \
+        flags="${5:+$5 }-fmerge-all-constants"
     argv_begin
     set -- $(preset_hostrt "$n"; preset_libcxx_static) \
         -DCMAKE_INSTALL_PREFIX="$prefix" \
         -DCMAKE_C_FLAGS="$flags" \
         -DCMAKE_CXX_FLAGS="$flags" \
-        -DCMAKE_ASM_FLAGS="$flags" \
+        -DCMAKE_ASM_FLAGS="$asmflags" \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx"
     argv_end
