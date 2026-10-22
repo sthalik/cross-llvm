@@ -1041,18 +1041,19 @@ autoconf_stage() {
     touch -- "$b/.done"
 }
 
-# Regenerates configure in git tree $1 with the command $2... (default
+# Regenerates configure in git tree $2 with the command $3... (default
 # autoreconf -vfi), once per commit: a run that touched configure every time
 # would make CPython's Makefile re-run it and rebuild everything.  The state
 # also holds configure's hash, because cpython-mingw tracks upstream's
 # configure, which knows nothing of MinGW, and a SYNC of the same commit
-# restores it.  It is kept inside .git, out of the tree's diff that
-# autoconf_stage records.
+# restores it.  It is kept in the build directory under the name $1, shared
+# by every prefix and host.  Inside the tree's .git it would need git's name
+# for that directory, which MSYS git prints as /home/..., a path busybox-w32
+# cannot open.  A second --build-dir over the same tree regenerates once more.
 autoreconf_once() {
-    local src=$1 f state
-    shift
+    local f=$topdir/.autoreconf-$1 src=$2 state
+    shift 2
     test $# -gt 0 || set -- autoreconf -vfi
-    f=$(git -C "$src" rev-parse --absolute-git-dir)/cross-llvm-autoreconf
     state=$(autoreconf_state "$src")
     test "$state" != "$(cat -- "$f" 2>/dev/null)" || return 0
     (cd -- "$src" && run "$@")
@@ -1709,7 +1710,7 @@ stage_swig() {
     need autoreconf bison
     resolve_bootstrap
     checkout "$SWIG_SRC" https://github.com/swig/swig "$SWIG_COMMIT"
-    autoreconf_once "$SWIG_SRC" "$SH" ./autogen.sh
+    autoreconf_once swig "$SWIG_SRC" "$SH" ./autogen.sh
     autoconf_stage swig "$SWIG_SRC" "$swigroot/bin/swig$EXE" \
         $(build_host_args) \
         --prefix="$(winpath "$swigroot")" \
@@ -1766,7 +1767,7 @@ stage_buildpython() {
     need autoreconf
     resolve_bootstrap
     checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
-    autoreconf_once "$PYTHON_SRC"
+    autoreconf_once python "$PYTHON_SRC"
     # The bootstrap's own windres where it has one.  stage1's llvm-windres
     # preprocesses with stage1's clang, which has no sysroot for this
     # machine before the stage2 stages.
@@ -1834,7 +1835,7 @@ stage_pydeps() {
 pydeps_libffi() {
     need autoreconf
     checkout "$LIBFFI_SRC" https://github.com/libffi/libffi "$LIBFFI_COMMIT"
-    autoreconf_once "$LIBFFI_SRC"
+    autoreconf_once libffi "$LIBFFI_SRC"
     autoconf_stage libffi "$LIBFFI_SRC" "$pydeps/lib/libffi.a" \
         --host="$TARGET" \
         --prefix="$(winpath "$pydeps")" \
@@ -1972,7 +1973,7 @@ stage_python() {
     test -f "$pydeps/lib/libffi.a" || die "no libffi in $pydeps; run pydeps"
     need autoreconf
     checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
-    autoreconf_once "$PYTHON_SRC"
+    autoreconf_once python "$PYTHON_SRC"
     d=$(winpath "$pydeps")
     # A static libcrypto needs its Windows libraries on every link that
     # pulls it in.  They go in LDFLAGS: module links omit LIBS, and _hashlib
