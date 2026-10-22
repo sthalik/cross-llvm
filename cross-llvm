@@ -2543,7 +2543,7 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs build= py_src
+    local d ldflags record_extra msystem= z=zs sqlite=-lsqlite3 build= py_src
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -2565,10 +2565,14 @@ stage_python() {
     # On a Linux or FreeBSD host python3 finds libpython through $ORIGIN:
     # make turns $$ into $, and the backslash keeps the link's shell from
     # expanding it.  zlib names its static library zs on Windows alone.
+    # sqlite's SQL math functions call ceil, floor and log, which a mingw
+    # link finds in the CRT and an ELF link in libm; without -lm configure's
+    # check fails and _sqlite3 is left out.
     ldflags=-s
     if test "$host_os" != mingw; then
         ldflags='-s -Wl,-rpath,\$$ORIGIN/../lib'
         z=z
+        sqlite='-lsqlite3 -lm'
     fi
     if test -f "$pydeps/lib/libssl.a"; then
         ldflags="$ldflags $(sed -n 's/^Libs\.private: *//p' "$pydeps/lib/pkgconfig/libcrypto.pc" | tr -d '\r')"
@@ -2617,7 +2621,7 @@ stage_python() {
         ZLIB_CFLAGS="-I$d/include" ZLIB_LIBS="-L$d/lib -l$z" \
         BZIP2_CFLAGS="-I$d/include" BZIP2_LIBS="-L$d/lib -lbz2" \
         LIBLZMA_CFLAGS="-I$d/include -DLZMA_API_STATIC" LIBLZMA_LIBS="-L$d/lib -llzma" \
-        LIBSQLITE3_CFLAGS="-I$d/include" LIBSQLITE3_LIBS="-L$d/lib -lsqlite3" \
+        LIBSQLITE3_CFLAGS="-I$d/include" LIBSQLITE3_LIBS="-L$d/lib $sqlite" \
         LDFLAGS="$ldflags" \
         CC="clang --target=$TARGET" \
         CXX="clang++ --target=$TARGET" \
