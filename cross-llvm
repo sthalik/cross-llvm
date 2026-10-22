@@ -641,9 +641,16 @@ fi
 # here, natively or emulated, 1 when it does not, 2 when the API is missing
 # (Windows before build 22000) or fails.  Built by the bootstrap compiler, the
 # one compiler sure to make programs for this machine: stage1 needs a sysroot
-# for it, which a cross prefix may lack.
+# for it, which a cross prefix may lack.  On Linux wine_runs answers, 0 or 1.
 machine_runs() {
     local d=$topdir/.machine-probe
+    if test "$build_os" = linux; then
+        machine_rc=1
+        if wine_runs "$1"; then
+            machine_rc=0
+        fi
+        return 0
+    fi
     if test -z "$build_arch"; then
         machine_rc=1
         return 0
@@ -680,6 +687,40 @@ C
         0|1|2) ;;
         *) die "$machine_probe $1 exited $machine_rc" ;;
     esac
+}
+
+# True when this Linux machine runs PE Machine $1: binfmt_misc hands files
+# starting MZ to wine, and wine runs $1 on this CPU without an emulator.
+# ARM64 on aarch64 is unverified.  The first time it is true, wineboot
+# creates or updates the wine prefix, whose messages would otherwise land
+# in the first output verify captures.
+wine_runs() {
+    local f
+    case ${build_triple%%-*}:$1 in
+        x86_64:0x8664|x86_64:0x14c|aarch64:0xaa64) ;;
+        *) return 1 ;;
+    esac
+    if test -z "${wine_checked:-}"; then
+        wine_checked=1 wine_interp=
+        if test "$(cat /proc/sys/fs/binfmt_misc/status 2>/dev/null)" = enabled; then
+            for f in /proc/sys/fs/binfmt_misc/*; do
+                case ${f##*/} in status|register) continue ;; esac
+                test "$(sed -n 1p "$f")" = enabled || continue
+                test "$(sed -n 's/^magic //p' "$f")" = 4d5a || continue
+                wine_interp=$(sed -n 's/^interpreter //p' "$f")
+                case ${wine_interp##*/} in
+                    *wine*) test -x "$wine_interp" && break ;;
+                esac
+                wine_interp=
+            done
+        fi
+        if test -n "$wine_interp"; then
+            run clean_env "$wine_interp" wineboot -i || die "wineboot -i failed"
+        else
+            log "no binfmt_misc entry runs PE files through wine; Windows programs will be built only"
+        fi
+    fi
+    test -n "$wine_interp"
 }
 
 # $1 from stage3's argument record for this prefix and host: what the
@@ -2389,15 +2430,34 @@ lld_emulation() {
     printf '%s\n' "$emu"
 }
 
-# Runs $@ with only PATH, TMP and SYSTEMROOT set; stage_verify says why.
+# Runs $@ under env -i with what stage_verify sets up; it says why.  On
+# Windows PATH, TMP and SYSTEMROOT.  On Linux PATH, HOME and wine's
+# settings; the DLL overrides stop wine offering to install Mono and Gecko.
+clean_env() {
+    if test "$build_os" = windows; then
+        env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "$@"
+    else
+        env -i "${clean:-PATH=/usr/bin:/bin}" "HOME=$HOME" \
+            ${WINEPREFIX:+"WINEPREFIX=$WINEPREFIX"} ${wine_path:+"WINEPATH=$wine_path"} \
+            WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=' "$@"
+    fi
+}
+
 clean_run() {
-    run env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "$@"
+    run clean_env "$@"
+}
+
+# binfmt_misc runs a PE file only with its execute bit, which nothing
+# promises a file written under wine has.
+runnable() {
+    test "$build_os" = windows || chmod +x -- "$@"
 }
 
 # Runs ./$1.exe when $TARGET's programs run here, and dies unless it prints $2.
 expect() {
     local out
     test "$runs" = yes || return 0
+    runnable "./$1.exe"
     out=$(clean_run "./$1.exe") || die "$1.exe died"
     out=${out%"$CR"}
     test "$out" = "$2" || die "$1.exe printed '$out', expected '$2'"
@@ -2413,10 +2473,9 @@ verify_wrappers() {
     check_machine "$t_machine" "${p}c99, ${p}c11 and ${p}as output" \
         "${p}c99.o" "${p}c11.o" "${p}as.o"
     # The MinGW driver prints its lld-link line to stderr under -###.
-    a=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-        "$u/bin/${p}ld$HOST_EXE" -### "${p}as.o" 2>&1 >/dev/null) || die "${p}ld -### failed"
-    b=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-        "$u/bin/ld.lld$HOST_EXE" -m "$emu" -### "${p}as.o" 2>&1 >/dev/null) ||
+    a=$(clean_env "$u/bin/${p}ld$HOST_EXE" -### "${p}as.o" 2>&1 >/dev/null) ||
+        die "${p}ld -### failed"
+    b=$(clean_env "$u/bin/ld.lld$HOST_EXE" -m "$emu" -### "${p}as.o" 2>&1 >/dev/null) ||
         die "ld.lld -m $emu -### failed"
     test "$a" = "$b" || die "${p}ld is not ld.lld -m $emu:
 $a"
@@ -2424,7 +2483,7 @@ $a"
 
 stage_verify() {
     local t=$builddir/verify rd u clean tmp built_lto a m n out lib owner norm \
-        runs bin_dlls emu sse x86 f builtins
+        runs bin_dlls emu sse x86 f builtins wine_path=
     log "verify: $TARGET"
     resolve_resource_dirs
     # env -i so that neither msys2 nor an older prefix can satisfy an import
@@ -2434,8 +2493,14 @@ stage_verify() {
     # TMP has to be handed through: env -i drops it, GetTempPath then falls back
     # to the Windows directory, and clang dies with "unable to make temporary
     # file". A DOS path, because the process reading it is native.
-    case $PATHSEP in
-        ';') u=$PREFIX
+    #
+    # Under wine the DLL search path is WINEPATH, ahead of the system
+    # directories.  Z: is wine's drive for /.
+    case $build_os$PATHSEP in
+        linux*) u=$PREFIX
+             clean="PATH=$u/bin:/usr/bin:/bin"
+             wine_path=Z:$(printf '%s' "$u/bin" | tr / '\\') ;;
+        *';') u=$PREFIX
              clean="PATH=$u/bin;C:/Windows/System32;C:/Windows" ;;
         *)   u=$(unixpath "$PREFIX")
              clean="PATH=$u/bin:/c/Windows/System32:/c/Windows" ;;
@@ -2722,6 +2787,7 @@ IDL
              clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O2 $daz tf.cpp -o tf$daz.exe
              test "$runs" = yes || continue
              for x in f:winpthreads tf:libcxx; do
+                 runnable "./${x%%:*}$daz.exe"
                  out=$(clean_run "./${x%%:*}$daz.exe") || die "${x%%:*}$daz.exe died"
                  out=${out%"$CR"}
                  case "$daz,$out" in
@@ -2738,6 +2804,7 @@ IDL
      if test -n "$x86"; then
          clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O2 cw.cpp -o cw.exe
          if test "$runs" = yes; then
+             runnable ./cw.exe
              out=$(clean_run ./cw.exe) || die "cw.exe died"
              out=${out%"$CR"}
              test "$out" = 007f ||
@@ -2748,12 +2815,15 @@ IDL
      # The MinGW driver adds Address for every arch (MinGW.cpp:648-656), so
      # only the table knows which have the runtime.
      if test "$t_asan" = yes; then
-         out=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-             "$u/bin/$TARGET-clang++$HOST_EXE" -fsanitize=address -### t.cpp 2>&1) ||
+         out=$(clean_env "$u/bin/$TARGET-clang++$HOST_EXE" -fsanitize=address -### t.cpp 2>&1) ||
              die "$TARGET-clang++ -fsanitize=address -### failed"
          lib=$(printf '%s\n' "$out" |
              sed -n 's/.*"\([^"]*asan_dynamic-[^"/]*\.dll\.a\)".*/\1/p' | sed -n 1p)
          test -n "$lib" || die "no asan_dynamic import library on the $TARGET asan link line"
+         # Under wine the path reads Z:\\home\\..., backslashes doubled by -###.
+         if test "$build_os" = linux; then
+             lib=$(printf '%s\n' "$lib" | sed 's|^[Zz]:||; s|\\\\*|/|g')
+         fi
          test -f "$lib" || die "missing $lib; run sanitizers"
          lib=${lib##*/}
          test -e "$PREFIX/bin/${lib%.a}" ||
@@ -2768,6 +2838,7 @@ IDL
      clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O1 -fprofile-instr-generate -fcoverage-mapping \
          t.cpp -o t-cov.exe
      if test "$runs" = yes; then
+         runnable ./t-cov.exe
          clean_run LLVM_PROFILE_FILE=t.profraw ./t-cov.exe
          test -f t.profraw || die "no profile written"
      fi
@@ -2781,8 +2852,8 @@ IDL
      else
          m=-m64
      fi
-     out=$(env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' \
-         "$u/bin/clang$HOST_EXE" $m -print-target-triple) || die "clang $m does not run"
+     out=$(clean_env "$u/bin/clang$HOST_EXE" $m -print-target-triple) ||
+         die "clang $m does not run"
      out=${out%"$CR"}
      n=$(normalize "$prefix_default")
      if test "$out" = "$norm" && test "$out" != "$n"; then
