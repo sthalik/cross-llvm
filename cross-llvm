@@ -12,13 +12,18 @@
 #   stage2  the sysroots -- mingw-w64 headers and CRT, compiler-rt, libunwind/libc++abi/
 #           libc++, winpthreads, sanitizers.  Built by stage1 into $PREFIX/<triple>,
 #           one per --target.
+#   hostrt  for a Linux host: compiler-rt, libunwind and libc++ for this
+#           machine, built by stage1 into stage1's prefix.  Everything stage1
+#           links for the host uses them in place of GCC's runtime and
+#           libstdc++.
 #   stage3  the shipped toolchain, for --host.  Built by stage1 against the host's
-#           sysroot, or for a Linux host against this machine's glibc and
-#           libstdc++, the latter linked statically.
+#           sysroot, or for a Linux host against this machine's glibc, with
+#           hostrt's runtimes linked statically.
 #
 # --lto covers libc++abi, libc++, winpthreads and libomp.  The CRT and libunwind
-# are always native, for the reasons stage_crt and stage_libunwind give.
-# compiler-rt forces -fno-lto on itself
+# are always native, for the reasons stage_crt and stage_libunwind give.  A
+# Linux host gets two libc++: stage1's own is native, and stage3 links a --lto
+# copy.  compiler-rt forces -fno-lto on itself
 # (AddCompilerRT.cmake:179-185).  stage3 is native because each of its 149
 # executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
@@ -33,8 +38,9 @@
 # <build-dir>/<prefix name>/<triple>.
 # tools, python, lcov and stage3 install programs for --host into $PREFIX,
 # and libxml2 and pydeps are linked into stage3 and python alone; these six
-# run once, for --host.  Every other stage runs once per --target, in list
-# order.  Stages run in --help's order, whatever order they are named in.
+# and hostrt run once, for --host.  Every other stage runs once per
+# --target, in list order.  Stages run in --help's order, whatever order
+# they are named in.
 # The first --target is clang's default and owns the unprefixed names: cc,
 # ld, as, widl, bin/libomp.dll.  A Linux host gets bin/libomp.dll alone:
 # the others would shadow this machine's own tools on PATH.  --help-targets
@@ -258,7 +264,7 @@ esac
 cd -- "$(dirname -- "$(realpath "$self_path")")"
 basedir=$PWD
 
-stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthreads tools sanitizers openmp libxml2 pydeps python lcov stage3 links config verify"
+stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthreads hostrt tools sanitizers openmp libxml2 pydeps python lcov stage3 links config verify"
 
 # One list drives the getopt spec, the parse and --help: TARGET is --target,
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
@@ -1038,7 +1044,8 @@ preset_libunwind_static() {
 # absent from LLVM_ENABLE_RUNTIMES (libcxxabi/CMakeLists.txt:64).  libunwind has
 # its own stage, so OFF, which changes linking only -- no compiled code -- and
 # the final link gets libunwind from -unwindlib.  GCC_S_LIB is pinned because
-# OFF is the branch that would otherwise probe for -lgcc_s.
+# OFF is the branch that would otherwise probe for -lgcc_s.  A Linux host's
+# libc++ keeps the pthread API.
 preset_libcxx_static() {
     printf '%s\n' \
         -DLIBCXXABI_ENABLE_SHARED=OFF \
@@ -1051,11 +1058,16 @@ preset_libcxx_static() {
         -DLIBCXX_USE_COMPILER_RT=ON \
         -DLIBCXX_CXX_ABI=libcxxabi \
         -DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=ON \
-        -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF \
-        -DLIBCXX_HAS_WIN32_THREAD_API=ON \
-        -DLIBCXXABI_HAS_WIN32_THREAD_API=ON \
-        -DLIBCXX_HAS_PTHREAD_API=OFF \
-        -DLIBCXXABI_HAS_PTHREAD_API=OFF \
+        -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF
+    case $TARGET in
+        *-mingw32)
+            printf '%s\n' \
+                -DLIBCXX_HAS_WIN32_THREAD_API=ON \
+                -DLIBCXXABI_HAS_WIN32_THREAD_API=ON \
+                -DLIBCXX_HAS_PTHREAD_API=OFF \
+                -DLIBCXXABI_HAS_PTHREAD_API=OFF ;;
+    esac
+    printf '%s\n' \
         -DLIBCXX_INCLUDE_TESTS=OFF \
         -DLIBCXX_INCLUDE_BENCHMARKS=OFF
 }
@@ -1338,39 +1350,16 @@ stage1_cfg() {
     rm -f -- "$probe.c" "$probe.s"
 }
 
-# stage1 defaults to compiler-rt, libunwind and libc++, which it has for
-# mingw targets alone, so a Linux host's cfg names GCC's runtime and
-# libstdc++, which clang finds through this machine's GCC install.  The probe
-# compiles, links and runs a C++ program.
-stage1_linux_cfg() {
-    local probe=$builddir/.host-probe cfg out
-    mkdir -p -- "$builddir"
-    cfg=$stage1/bin/$(normalize "$TARGET").cfg
-    printf '%s\n' -rtlib=libgcc -unwindlib=libgcc -stdlib=libstdc++ > "$cfg.new.$$"
-    mv -f -- "$cfg.new.$$" "$cfg"
-    printf '#include <iostream>\nint main() { std::cout << "ok" << std::endl; }\n' > "$probe.cpp"
-    "$stage1/bin/clang++$BUILD_EXE" --target="$TARGET" "$probe.cpp" -o "$probe" ||
-        die "stage1 cannot link a C++ program for $TARGET through $cfg"
-    out=$("$probe") || die "$probe did not run"
-    test "$out" = ok || die "$probe printed '$out', expected 'ok'"
-    rm -f -- "$probe.cpp" "$probe"
-}
-
-# Every listed target's cfg, and the host's when a host stage runs: tools
-# and stage3 reach the host sysroot, or a Linux host's runtime libraries,
-# through it alone.
+# Every listed target's cfg, and a mingw host's when a host stage runs:
+# tools and stage3 reach the host sysroot through it alone.  A Linux host
+# needs none: hostrt puts its runtimes where stage1's driver looks.
 stage1_cfgs() {
     local t
     for t in $targets; do
         use_target "$t"
         stage1_cfg
     done
-    test -n "$host_stages_requested" || return 0
-    if test "$host_os" = linux; then
-        use_host
-        stage1_linux_cfg
-        return 0
-    fi
+    test -n "$host_stages_requested" && test "$host_os" = mingw || return 0
     case " $targets " in
         *" $host_triple "*) ;;
         *) use_target "$host_triple"
@@ -1661,6 +1650,156 @@ PATCH
         CFLAGS="-g -O3${lto_flag:+ $lto_flag}" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
+}
+
+# stage1 building this machine's runtimes for triple $1, clang's spelling:
+# the install directories are named after it, and the driver looks them up
+# by that name.  As for a sysroot's, nothing can link before they exist.
+preset_hostrt() {
+    printf '%s\n' \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$stage1/bin/clang$BUILD_EXE" \
+        -DCMAKE_CXX_COMPILER="$stage1/bin/clang++$BUILD_EXE" \
+        -DCMAKE_ASM_COMPILER="$stage1/bin/clang$BUILD_EXE" \
+        -DCMAKE_AR="$stage1/bin/llvm-ar$BUILD_EXE" \
+        -DCMAKE_RANLIB="$stage1/bin/llvm-ranlib$BUILD_EXE" \
+        -DCMAKE_C_COMPILER_TARGET="$1" \
+        -DCMAKE_CXX_COMPILER_TARGET="$1" \
+        -DCMAKE_ASM_COMPILER_TARGET="$1" \
+        -DLLVM_DEFAULT_TARGET_TRIPLE="$1" \
+        -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_C_COMPILER_WORKS=TRUE \
+        -DCMAKE_CXX_COMPILER_WORKS=TRUE \
+        -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+}
+
+# libc++abi and libc++ for triple $1, built in directory $2 under the name
+# $3, installed into $4, compiled with flags $5.
+hostrt_libcxx() {
+    local n=$1 builddir=$2 name=$3 prefix=$4 flags=$5
+    argv_begin
+    set -- $(preset_hostrt "$n"; preset_libcxx_static) \
+        -DCMAKE_INSTALL_PREFIX="$prefix" \
+        -DCMAKE_C_FLAGS="$flags" \
+        -DCMAKE_CXX_FLAGS="$flags" \
+        -DCMAKE_ASM_FLAGS="$flags" \
+        -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+        -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx"
+    argv_end
+    cmake_stage "$name" "$LLVM_SRC/runtimes" "$@"
+}
+
+# Links and runs a C++ program that throws, with stage1's arguments $4...,
+# scratch file stem $1.  Dies unless libc++.a came from directory $2,
+# libunwind.a and the CRT object from stage1's directories for triple $3,
+# and nothing beyond glibc is needed.  The driver names a library's
+# directory with ../ in it, so files are compared, not their paths.
+hostrt_probe() {
+    local p=$1 dir=$2 n=$3 out want f
+    shift 3
+    printf '%s\n' '#include <iostream>' '#include <stdexcept>' \
+        'int main(int argc, char **)' '{' '    try {' \
+        '        if (argc)' '            throw std::runtime_error("ok");' \
+        '    } catch (const std::exception &e) {' \
+        '        std::cout << e.what() << std::endl;' '    }' '}' > "$p.cpp"
+    # --trace prints one input per line, an archive member as archive(member).
+    out=$("$stage1/bin/clang++$BUILD_EXE" --target="$TARGET" -O2 "$@" \
+              "$p.cpp" -o "$p" -Wl,--trace) ||
+        die "stage1 cannot link a C++ program for $TARGET"
+    for want in "$dir/libc++.a" "$stage1/lib/$n/libunwind.a" \
+                "$stage1_resource/lib/$n/clang_rt.crtbegin.o"; do
+        f=$(printf '%s\n' "$out" |
+                sed -n 's/(.*//; s|^[^/]*||; \|/'"${want##*/}"'$|p' | sort -u)
+        test -n "$f" && test "$f" -ef "$want" ||
+            die "$p linked ${f:-no ${want##*/}}, not $want"
+    done
+    check_needed "$p" "$p"
+    out=$("$p") || die "$p did not run"
+    test "$out" = ok || die "$p printed '$out', expected 'ok'"
+    rm -f -- "$p.cpp" "$p"
+}
+
+# A Linux host's runtimes, in place of GCC's runtime and libstdc++: the
+# builtins and CRT objects in stage1's resource directory, and libunwind and
+# libc++ in its lib/<triple>, the driver's own search directories.  libunwind
+# is native for the reason stage_libunwind gives.  stage3's libc++ is a --lto
+# copy under the prefix's build directory, reached through stage3's -L.
+stage_hostrt() {
+    local n lto=$builddir/libcxx-lto-prefix
+    if test "$host_os" != linux; then
+        log "hostrt: nothing to build; $host_triple programs link their sysroot's runtimes"
+        return 0
+    fi
+    log "hostrt: compiler-rt, libunwind and libc++ for $TARGET"
+    test -x "$stage1/bin/clang$BUILD_EXE" || die "stage1 is not built"
+    resolve_resource_dirs
+    n=$(normalize "$TARGET")
+    hostrt_stage1 "$n"
+    if test -z "$lto_flag"; then
+        log "hostrt: no --lto, so stage3 links stage1's libc++"
+        return 0
+    fi
+    hostrt_libcxx "$n" "$builddir" libcxx-lto "$lto" "$lto_flag"
+    # stage3 compiles against stage1's headers and links this copy.
+    cmp -s -- "$stage1/include/$n/c++/v1/__config_site" \
+            "$lto/include/$n/c++/v1/__config_site" ||
+        die "$lto/include/$n/c++/v1/__config_site differs from stage1's"
+    hostrt_probe "$builddir/.libcxx-lto-probe" "$lto/lib/$n" "$n" \
+        -L"$lto/lib/$n" -static-libstdc++
+}
+
+# stage_hostrt's part installed into stage1, for triple $1.  Shared by every
+# prefix, as stage1 is, so built in its directory.
+hostrt_stage1() {
+    local n=$1 builddir=$topdir/stage1-runtimes
+    argv_begin
+    set -- $(preset_hostrt "$n") \
+        -DCMAKE_INSTALL_PREFIX="$stage1_resource" \
+        -DLLVM_ENABLE_RUNTIMES=compiler-rt \
+        -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+        -DCOMPILER_RT_USE_BUILTINS_LIBRARY=ON \
+        -DCOMPILER_RT_BUILD_BUILTINS=ON \
+        -DCOMPILER_RT_BUILD_CRT=ON \
+        -DCOMPILER_RT_EXCLUDE_ATOMIC_BUILTIN=OFF \
+        -DCOMPILER_RT_BUILD_SANITIZERS=OFF \
+        -DCOMPILER_RT_BUILD_PROFILE=OFF \
+        -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
+        -DCOMPILER_RT_BUILD_LIBFUZZER=OFF \
+        -DCOMPILER_RT_BUILD_MEMPROF=OFF \
+        -DCOMPILER_RT_BUILD_ORC=OFF \
+        -DCOMPILER_RT_BUILD_XRAY=OFF \
+        -DCOMPILER_RT_BUILD_GWP_ASAN=OFF
+    argv_end
+    cmake_stage compiler-rt-builtins "$LLVM_SRC/runtimes" "$@"
+
+    argv_begin
+    set -- $(preset_hostrt "$n"; preset_libunwind_static) \
+        -DCMAKE_INSTALL_PREFIX="$stage1" \
+        -DCMAKE_C_FLAGS=-fno-lto \
+        -DCMAKE_CXX_FLAGS=-fno-lto \
+        -DCMAKE_ASM_FLAGS=-fno-lto \
+        -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+        -DLLVM_ENABLE_RUNTIMES=libunwind
+    argv_end
+    cmake_stage libunwind "$LLVM_SRC/runtimes" "$@"
+
+    hostrt_libcxx "$n" "$builddir" libcxx "$stage1" ""
+    hostrt_probe "$builddir/.probe" "$stage1/lib/$n" "$n"
+}
+
+# Dies unless hostrt has built what a Linux host's stages link, with the
+# --lto copy when stage3 is to link it.
+check_hostrt() {
+    local n=
+    if test -x "$stage1/bin/clang$BUILD_EXE"; then
+        n=$(normalize "$host_triple")
+    fi
+    test -n "$n" && test -f "$stage1/lib/$n/libc++.a" ||
+        die "stage1 has no runtimes for $host_triple; add hostrt to the stages"
+    test -z "$stage3_requested" || test -z "$lto_flag" ||
+        test -f "$pdir/$host_triple/libcxx-lto-prefix/lib/$n/libc++.a" ||
+        die "no --lto libc++ for stage3 to link; add hostrt to the stages"
 }
 
 # gendef and widl are programs for --host, built once per run, so they
@@ -2432,21 +2571,26 @@ preset_cross_host() {
         -DCROSS_TOOLCHAIN_FLAGS_NATIVE="$1"
 }
 
-# preset_static_link for a mingw host.  A Linux host links libstdc++
+# preset_static_link for a mingw host.  A Linux host links libc++
 # statically into executables and shared libraries alike
-# (HandleLLVMStdlib.cmake), and glibc and libgcc_s shared.
+# (HandleLLVMStdlib.cmake), and glibc shared; $2 is its link flags.
 preset_host_link() {
     if test "$host_os" = mingw; then
         preset_static_link "$@"
-    else
-        printf '%s\n' -DLLVM_STATIC_LINK_CXX_STDLIB=ON
+        return 0
     fi
+    printf '%s\n' -DLLVM_STATIC_LINK_CXX_STDLIB=ON
+    test -n "${2:-}" || return 0
+    printf '%s\n' \
+        "-DCMAKE_EXE_LINKER_FLAGS=$2" \
+        "-DCMAKE_SHARED_LINKER_FLAGS=$2" \
+        "-DCMAKE_MODULE_LINKER_FLAGS=$2"
 }
 
 stage_stage3() {
     log "stage3: final toolchain for $TARGET, default target $default_target"
     resolve_resource_dirs
-    local cflags= ldflags= host native= ncc ncxx f
+    local cflags= ldflags= host native= ncc ncxx f lib
     if test "$WITH_LIBXML2" = 1 && test "$host_os" = mingw; then
         cflags=-DLIBXML_STATIC
         ldflags=-lbcrypt
@@ -2454,6 +2598,15 @@ stage_stage3() {
     # Explicit even when native: GetHostTriple.cmake:19-33 infers it from
     # CMAKE_HOST_SYSTEM_PROCESSOR, which names the build machine.
     host=$(normalize "$TARGET")
+    # hostrt's --lto libc++.  A user's -L goes ahead of the driver's own
+    # directories (Gnu.cpp:437-439), which hold stage1's copy.
+    if test "$host_os" = linux && test -n "$lto_flag"; then
+        lib=$builddir/libcxx-lto-prefix/lib/$host
+        case $lib in
+            *[[:space:]]*) die "stage3 cannot link $lib: CMake's linker flags hold no path with a space; pass another --build-dir" ;;
+        esac
+        ldflags=-L$lib
+    fi
     # Computed here: a die inside 'set -- $(...)' would not stop the script.
     if test -n "$cross_host"; then
         need "$bootstrap_cc" "$bootstrap_cxx"
@@ -2564,12 +2717,11 @@ check_machine() {
 $bad"
 }
 
-# What a Linux host's programs may need from the system: glibc, and
-# libgcc_s, which -unwindlib=libgcc links shared.  libstdc++ is absent:
-# stage3 links it statically, and nothing else here is C++.  ld-linux's
-# name varies by arch and is matched apart.
+# What a Linux host's programs may need from the system: glibc alone.
+# hostrt's libunwind and libc++ are linked statically, so GCC's libgcc_s and
+# libstdc++ are absent.  ld-linux's name varies by arch and is matched apart.
 ELF_SYSTEM_LIBS="libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1
-libutil.so.1 libgcc_s.so.1"
+libutil.so.1"
 
 # Dies naming every ELF file among $2... that needs a library outside
 # ELF_SYSTEM_LIBS and the sonames among $2..., has a RUNPATH or RPATH entry
@@ -3498,12 +3650,10 @@ make_wrapper() {
     # here, and without --target it builds for the default target.  lld's
     # MinGW driver writes no timestamp only when told (MinGW/Driver.cpp:403),
     # and the comparison below needs identical builds.  A Linux host's
-    # runtime is named here because stage1's cfg for it is written only on
-    # runs with a host stage.
+    # wrappers link hostrt's runtimes.
     if test "$host_os" = linux; then
         printf '#define TOOL "%s"\n%s\n' "$tool" "$3" > "$h"
-        run "$stage1/bin/clang$BUILD_EXE" --no-default-config --target="$host_triple" \
-            -rtlib=libgcc -unwindlib=libgcc -O2 \
+        run "$stage1/bin/clang$BUILD_EXE" --no-default-config --target="$host_triple" -O2 \
             -include "$h" "$w/wrapper.c" -o "$d/$name.new"
     else
         printf '#define TOOL L"%s"\n%s\n' "$tool" "$3" > "$h"
@@ -3754,7 +3904,7 @@ for s in $requested; do
         tools|libxml2|pydeps|python|stage3) host_stages_requested=1 ;;
     esac
     case $s in
-        stage1|swig|buildpython|headers|lcov|links|config|verify) ;;
+        stage1|swig|buildpython|headers|hostrt|lcov|links|config|verify) ;;
         *) needs_cfg=1 ;;
     esac
 done
@@ -3767,6 +3917,10 @@ if test -n "$host_stages_requested" && test "$host_os" = mingw &&
         *) die "$PREFIX/$host_triple has no libc++.a for the host programs; add $host_arch to --target" ;;
     esac
     requested libcxx || die "$PREFIX/$host_triple has no libc++.a for the host programs; add libcxx to the stages"
+fi
+if test "$host_os" = linux && ! requested hostrt &&
+        { test -n "$host_stages_requested" || requested links; }; then
+    check_hostrt
 fi
 if test -n "$stage3_requested"; then
     check_backend_drop
@@ -3796,7 +3950,7 @@ for s in $stages; do
             stage1_cfgs ;;
         swig|buildpython)
             "stage_$s" ;;
-        tools|libxml2|pydeps|python|lcov|stage3)
+        hostrt|tools|libxml2|pydeps|python|lcov|stage3)
             use_host
             log "$s: host $TARGET${sysroot:+, sysroot $sysroot}, build $builddir"
             "stage_$s"
