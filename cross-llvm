@@ -16,8 +16,9 @@
 #           sysroot, or for a Linux host against this machine's glibc and
 #           libstdc++, the latter linked statically.
 #
-# --lto covers libc++abi and libc++, nothing else.  libunwind is always native,
-# for the reason stage_libunwind gives.  compiler-rt forces -fno-lto on itself
+# --lto covers libc++abi, libc++, winpthreads and libomp.  The CRT and libunwind
+# are always native, for the reasons stage_crt and stage_libunwind give.
+# compiler-rt forces -fno-lto on itself
 # (AddCompilerRT.cmake:179-185).  stage3 is native because each of its 149
 # executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
@@ -1657,7 +1658,7 @@ PATCH
         --libdir="$sysroot/lib" \
         --enable-static --disable-shared \
         --enable-silent-rules \
-        CFLAGS="-g -O3" \
+        CFLAGS="-g -O3${lto_flag:+ $lto_flag}" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 }
@@ -1776,6 +1777,13 @@ stage_openmp() {
     #
     # openmp/runtime enables ASM_MASM under WIN32, so CMake goes looking for
     # ml64.exe. llvm-ml stands in, but assembles as ml unless told -m64.
+    #
+    # $lto_flag goes in libomp's own flags.  In CMAKE_<LANG>_FLAGS it makes
+    # CMake's -c --target identification object bitcode, which CMake cannot
+    # read, so it retries with a link for stage1's default triple.  Once
+    # hostrt lets that link succeed off Windows, CMake identifies this
+    # machine's platform, and libomp.dll's link gets ELF lld's
+    # --dependency-file.
     local masmflags=
     if target_if 'defined(__x86_64__)' clang; then
         masmflags=-m64
@@ -1788,6 +1796,8 @@ stage_openmp() {
         -DCMAKE_CXX_COMPILER_WORKS=TRUE \
         -DCMAKE_ASM_MASM_COMPILER="$stage1/bin/llvm-ml$BUILD_EXE" \
         -DLLVM_ENABLE_RUNTIMES=openmp \
+        -DLIBOMP_CXXFLAGS="$lto_flag" \
+        -DLIBOMP_LDFLAGS="$lto_flag" \
         -DLIBOMP_ASMFLAGS="$masmflags"
     argv_end
     cmake_stage openmp "$LLVM_SRC/runtimes" "$@"
@@ -2685,6 +2695,26 @@ member_is_bitcode() {
     test "$("$ar" p "$1" "$m" | head -c 2)" = BC
 }
 
+# Dies unless archive $1's member matching $2 is bitcode exactly when stage $3
+# was built with -flto, as the line of its record starting $4 says.  The
+# record, not this run's --lto: verify is its own stage, and the --lto default
+# would condemn a healthy sysroot built the other way.
+check_archive_lto() {
+    local lto=$lto_flag record=$builddir/.args-$3
+    if test -f "$record"; then
+        case $(sed -n "s/^$4//p" "$record") in
+            *-flto*) lto=-flto ;;
+            *) lto= ;;
+        esac
+    fi
+    if test -n "$lto"; then
+        member_is_bitcode "$1" "$2" ||
+            die "${1##*/} is native COFF though $3 was built with LTO"
+    elif member_is_bitcode "$1" "$2"; then
+        die "${1##*/} is bitcode though $3 was built without LTO"
+    fi
+}
+
 # lld's emulation for triple $1, from the link line stage1's driver plans.
 lld_emulation() {
     local f=$topdir/.emulation-probe.c out emu
@@ -2750,7 +2780,7 @@ $a"
 }
 
 stage_verify() {
-    local t=$builddir/verify rd u clean tmp built_lto a m n out lib owner norm \
+    local t=$builddir/verify rd u clean tmp a m n out lib owner norm \
         runs bin_dlls emu sse x86 f builtins widl wine_path=
     log "verify: $TARGET"
     resolve_resource_dirs
@@ -2792,24 +2822,12 @@ stage_verify() {
     if member_is_bitcode "$sysroot/lib/libunwind.a" Unwind-seh; then
         die "libunwind.a is bitcode; a catch under LTO will terminate"
     fi
-    # What libc++ was actually built with, not what --lto says on this run:
-    # verify is its own stage, and the --lto default would condemn a healthy
-    # sysroot built the other way.
-    built_lto=$lto_flag
-    if test -f "$builddir/.args-libcxx"; then
-        case $(sed -n 's/^-DCMAKE_CXX_FLAGS=//p' "$builddir/.args-libcxx") in
-            *-flto*) built_lto=-flto ;;
-            *) built_lto= ;;
-        esac
-    fi
     for a in libc++.a libc++abi.a; do
-        if test -n "$built_lto"; then
-            member_is_bitcode "$sysroot/lib/$a" exception ||
-                die "$a is native COFF though libcxx was built with LTO"
-        elif member_is_bitcode "$sysroot/lib/$a" exception; then
-            die "$a is bitcode though libcxx was built without LTO"
-        fi
+        check_archive_lto "$sysroot/lib/$a" exception libcxx -DCMAKE_CXX_FLAGS=
     done
+    if test -f "$sysroot/lib/libwinpthread.a"; then
+        check_archive_lto "$sysroot/lib/libwinpthread.a" la-thread winpthreads CFLAGS=
+    fi
     # compiler-rt forces -fno-lto on itself (AddCompilerRT.cmake), so bitcode
     # here means the flag leaked in and every non-LTO link would break.
     if member_is_bitcode "$builtins" .; then
@@ -2954,6 +2972,22 @@ int main()
     std::printf("%04x\n", t);
 }
 CXX
+    # libomp.dll is an LTO link whose API reaches the program only through
+    # libomp.def's exports.
+    cat > "$t/omp.c" <<'C'
+#include <omp.h>
+#include <stdio.h>
+
+int main(void)
+{
+    long sum = 0;
+#pragma omp parallel for reduction(+ : sum) num_threads(4)
+    for (long i = 1; i <= 1000; i++)
+        sum += i;
+    printf("%ld %d\n", sum, omp_get_num_procs() > 0);
+    return 0;
+}
+C
     printf '#ifndef __cplusplus\n#error C, not C++\n#endif\n' > "$t/cxx.c"
     printf '#if __STDC_VERSION__ != 199901L\n#error not C99\n#endif\nint x;\n' > "$t/c99.c"
     printf '#if __STDC_VERSION__ != 201112L\n#error not C11\n#endif\nint x;\n' > "$t/c11.c"
@@ -3051,6 +3085,15 @@ IDL
 
      clean_run "$u/bin/$TARGET-clang++$HOST_EXE" -std=c++20 -O2 -municode tw.cpp -o tw.exe
      expect tw "ok negative"
+
+     # Copied beside the program: bin holds the default target's libomp.dll.
+     if test -f "$sysroot/bin/libomp.dll"; then
+         clean_run "$u/bin/$TARGET-clang$HOST_EXE" -O2 -fopenmp omp.c -o omp.exe
+         cp -f -- "$sysroot/bin/libomp.dll" .
+         expect omp "500500 1"
+     else
+         log "verify: no OpenMP program; $sysroot/bin has no libomp.dll, run openmp"
+     fi
 
      # -mno-daz-ftz shows the thread copies its creator rather than forcing
      # the bits on.
