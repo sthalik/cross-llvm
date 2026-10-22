@@ -270,11 +270,11 @@ stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthread
 # One list drives the getopt spec, the parse and --help: TARGET is --target,
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
 OPTS="TARGET HOST LLVM_VERSION LLVM_COMMIT PREFIX LLVM_PROJECTS
-MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT SWIG_COMMIT
-LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT SQLITE_COMMIT OPENSSL_COMMIT
+MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT CPYTHON_COMMIT
+SWIG_COMMIT LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT SQLITE_COMMIT OPENSSL_COMMIT
 BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS BUILD_DIR
-LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC SWIG_SRC LIBFFI_SRC
-ZLIB_SRC XZ_SRC SQLITE_SRC OPENSSL_SRC BZIP2_SRC"
+LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC CPYTHON_SRC SWIG_SRC
+LIBFFI_SRC ZLIB_SRC XZ_SRC SQLITE_SRC OPENSSL_SRC BZIP2_SRC"
 FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
 BOOLS="WITH_LIBXML2 WITH_PYTHON"
@@ -428,6 +428,9 @@ test -z "${LLVM_TARGETS+set}" ||
 # msys2's fork carries the MinGW port; its mingw-v3.14.9 branch was created
 # without the port's commits.
 : "${PYTHON_COMMIT:=mingw-v3.14.8}"
+# Upstream, for a host other than Windows, where the fork does not build.
+# Same version as PYTHON_COMMIT: one build Python serves both.
+: "${CPYTHON_COMMIT:=v3.14.8}"
 : "${SWIG_COMMIT:=v4.5.1}"
 : "${LIBFFI_COMMIT:=v3.5.2}"
 : "${ZLIB_COMMIT:=v1.3.2}"
@@ -455,6 +458,7 @@ case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 : "${LIBXML2_SRC:=$basedir/libxml2}"
 : "${LCOV_SRC:=$basedir/lcov}"
 : "${PYTHON_SRC:=$basedir/cpython-mingw}"
+: "${CPYTHON_SRC:=$basedir/cpython}"
 : "${SWIG_SRC:=$basedir/swig}"
 : "${LIBFFI_SRC:=$basedir/libffi}"
 : "${ZLIB_SRC:=$basedir/zlib}"
@@ -2203,6 +2207,18 @@ stage_buildpython() {
     check_python_imports "$buildpy"
 }
 
+# The host's CPython checked out into py_src: the fork for a Windows host,
+# upstream for any other.
+python_checkout() {
+    if test "$host_os" = mingw; then
+        py_src=$PYTHON_SRC
+        checkout "$py_src" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
+    else
+        py_src=$CPYTHON_SRC
+        checkout "$py_src" https://github.com/python/cpython "$CPYTHON_COMMIT"
+    fi
+}
+
 # Off Windows the build Python is the system's, linked to where a built one
 # would be.  cpython-mingw does not build there: pathconfig.c lacks
 # <wctype.h> outside MinGW, and its Makefile builds pythonw and
@@ -2210,15 +2226,15 @@ stage_buildpython() {
 # Python of its own major.minor, hence the versioned name; FreeBSD's
 # python314 package installs python3.14 and no python3.
 buildpython_system() {
-    local v py
-    checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
+    local v py py_src
+    python_checkout
     v=$(awk '$1 == "#define" && $2 == "PY_MAJOR_VERSION" { M = $3 }
              $1 == "#define" && $2 == "PY_MINOR_VERSION" { m = $3 }
              END { if (M != "" && m != "") print M "." m }' \
-        "$PYTHON_SRC/Include/patchlevel.h") || v=
-    test -n "$v" || die "no version in $PYTHON_SRC/Include/patchlevel.h"
+        "$py_src/Include/patchlevel.h") || v=
+    test -n "$v" || die "no version in $py_src/Include/patchlevel.h"
     py=$(command -v "python$v") ||
-        die "no python$v on PATH: cpython-mingw $PYTHON_COMMIT needs a build Python of its version"
+        die "no python$v on PATH: the host's CPython in $py_src needs a build Python of its version"
     log "buildpython: $buildpy/bin/python3 is $py"
     mkdir -p -- "$buildpy/bin"
     ln -sf -- "$py" "$buildpy/bin/python3"
@@ -2378,16 +2394,19 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs build=
+    local d ldflags record_extra msystem= z=zs build= py_src
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
         die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
     test -e "$buildpy/bin/python3$BUILD_EXE" || die "no build Python in $buildpy; run buildpython"
     test -f "$pydeps/lib/libffi.a" || die "no libffi in $pydeps; run pydeps"
-    need autoreconf
-    checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
-    autoreconf_once python "$PYTHON_SRC"
+    python_checkout
+    # Only the fork needs autoreconf: it commits upstream's configure.
+    if test "$host_os" = mingw; then
+        need autoreconf
+        autoreconf_once python "$py_src"
+    fi
     d=$(winpath "$pydeps")
     # A static libcrypto needs its Windows libraries on every link that
     # pulls it in.  They go in LDFLAGS: module links omit LIBS, and _hashlib
@@ -2430,9 +2449,9 @@ stage_python() {
     if test "$build_os" = windows; then
         msystem=MSYSTEM=MINGW64
     elif test "$host_os" = mingw; then
-        build=$("$SH" "$PYTHON_SRC/config.guess") || die "python: config.guess failed"
+        build=$("$SH" "$py_src/config.guess") || die "python: config.guess failed"
     fi
-    autoconf_stage python "$PYTHON_SRC" "$pyroot/bin/python3$HOST_EXE" \
+    autoconf_stage python "$py_src" "$pyroot/bin/python3$HOST_EXE" \
         ${build_arch:+--build=$build_arch-w64-mingw32} \
         ${build:+--build=$build} \
         $host_flag \
