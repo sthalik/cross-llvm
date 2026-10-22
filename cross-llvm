@@ -1810,7 +1810,9 @@ preset_hostrt() {
 }
 
 # libc++abi and libc++ for triple $1, built in directory $2 under the name
-# $3, installed into $4, compiled with flags $5.
+# $3, installed into $4, compiled with flags $5.  libc++abi is native even
+# under -flto: stage3's objects are native, so LTO could inline none of it
+# into them.
 hostrt_libcxx() {
     local n=$1 builddir=$2 name=$3 prefix=$4 asmflags=$5 \
         flags="${5:+$5 }-fmerge-all-constants"
@@ -1820,6 +1822,7 @@ hostrt_libcxx() {
         -DCMAKE_C_FLAGS="$flags" \
         -DCMAKE_CXX_FLAGS="$flags" \
         -DCMAKE_ASM_FLAGS="$asmflags" \
+        ${5:+"-DLIBCXXABI_ADDITIONAL_COMPILE_FLAGS=-fno-lto"} \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx"
     argv_end
@@ -1875,7 +1878,7 @@ hostrt_probe() {
 # stage3's libc++ is a --lto copy under the prefix's build directory,
 # reached through stage3's -L.
 stage_hostrt() {
-    local n lto=$builddir/libcxx-lto-prefix
+    local n f lto=$builddir/libcxx-lto-prefix
     if test "$host_os" = mingw; then
         log "hostrt: nothing to build; $host_triple programs link their sysroot's runtimes"
         return 0
@@ -1890,6 +1893,11 @@ stage_hostrt() {
         return 0
     fi
     hostrt_libcxx "$n" "$builddir" libcxx-lto "$lto" "$lto_flag"
+    for f in libc++.a libc++abi.a; do
+        if member_is_bitcode "$lto/lib/$n/$f" '^cxa_personality'; then
+            die "$lto/lib/$n/$f holds libc++abi as bitcode; see hostrt_libcxx"
+        fi
+    done
     # stage3 compiles against stage1's headers and links this copy.
     cmp -s -- "$stage1/include/$n/c++/v1/__config_site" \
             "$lto/include/$n/c++/v1/__config_site" ||
