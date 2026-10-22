@@ -1410,8 +1410,12 @@ stage_winpthreads() {
         die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
     # The MXCSR copy from stage_libcxx, for pthread_create.  mxcsr goes last:
     # with dependency tracking off, a KEEP rebuild recompiles only thread.c,
-    # and the objects it keeps still use the old member offsets.
-    apply_patch "$MINGW_SRC" winpthreads-thread-mxcsr <<'PATCH'
+    # and the objects it keeps still use the old member offsets.  A tree whose
+    # pthread_create saves the creator's fenv_t needs none of it: fesetenv
+    # restores MXCSR, FTZ and DAZ included, and the x87 control word.
+    grep -qF 'fegetenv (&tv->fenv)' \
+            "$MINGW_SRC/mingw-w64-libraries/winpthreads/src/thread.c" ||
+        apply_patch "$MINGW_SRC" winpthreads-thread-mxcsr <<'PATCH'
 diff --git a/mingw-w64-libraries/winpthreads/src/thread.c b/mingw-w64-libraries/winpthreads/src/thread.c
 --- a/mingw-w64-libraries/winpthreads/src/thread.c
 +++ b/mingw-w64-libraries/winpthreads/src/thread.c
