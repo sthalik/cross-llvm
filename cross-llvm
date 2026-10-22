@@ -24,8 +24,9 @@
 # runs; pydeps builds CPython's module dependencies as static archives, and
 # python installs CPython with a shared libpython into $PREFIX/python.
 #
-# stage1, swig, buildpython and the patches live in build/, shared by every
-# prefix and target; everything else goes under build/<prefix name>/<triple>.
+# stage1, swig, buildpython and the patches live in --build-dir, shared by
+# every prefix and target; everything else goes under
+# <build-dir>/<prefix name>/<triple>.
 # tools, python, lcov and stage3 install programs for --host into $PREFIX,
 # and libxml2 and pydeps are linked into stage3 and python alone; these six
 # run once, for --host.  Every other stage runs once per --target, in list
@@ -233,7 +234,7 @@ stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthread
 OPTS="TARGET HOST LLVM_VERSION LLVM_COMMIT PREFIX LLVM_PROJECTS
 MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT SWIG_COMMIT
 LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT SQLITE_COMMIT OPENSSL_COMMIT
-BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS
+BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS BUILD_DIR
 LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC SWIG_SRC LIBFFI_SRC
 ZLIB_SRC XZ_SRC SQLITE_SRC OPENSSL_SRC BZIP2_SRC"
 FLAGS="SYNC KEEP HELP_TARGETS"
@@ -310,8 +311,10 @@ unset getopt_rc
 opt_spec=help
 opt_short=h
 for opt_n in $OPTS; do opt_spec="$opt_spec,$(optname "$opt_n"):"; done
-# --targets: a spelling of --target that --help leaves out.
-opt_spec="$opt_spec,targets:"
+# --targets and --build: spellings of --target and --build-dir that --help
+# leaves out.  Autoconf's --build, this machine's triple, has no option here:
+# the bootstrap compiler tells it.
+opt_spec="$opt_spec,targets:,build:"
 for opt_n in $FLAGS; do opt_spec="$opt_spec,$(optname "$opt_n")"; done
 for opt_n in $BOOLS; do
     opt_o=$(optname "$opt_n")
@@ -342,6 +345,7 @@ while :; do
                    opt_n=WITH_$(printf '%s' "${1#--without-}" | tr 'a-z-' 'A-Z_')
                    opt_v=0 ;;
                --targets) opt_n=TARGET ;;
+               --build) opt_n=BUILD_DIR ;;
                --*) opt_n=$(varname "$1") ;;
                *) opt_n=$(shortvar "${1#-}") ;;
            esac
@@ -389,6 +393,7 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${LINK_JOBS:=$((JOBS / 4))}"
 case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 
+: "${BUILD_DIR:=$basedir/build}"
 #: "${LLVM_SRC:=$basedir/llvm-project-VERSION}"
 : "${LLVM_SRC:=$basedir/llvm-project}"
 : "${MINGW_SRC:=$basedir/mingw-w64}"
@@ -464,16 +469,28 @@ esac
 need cmake ninja git sed awk od "$SH" "$MAKE"
 
 # PREFIX is DOS-style because it reaches mingw-w64's configure, which has no
-# MSYS layer to convert it. Everything under build/ stays MSYS-style so it can
-# go on PATH, where a drive letter would read as a separator; MSYS converts
-# those for cmake on the way through.
+# MSYS layer to convert it. The build directory takes $basedir's dialect,
+# MSYS-style under MSYS, so its paths can go on PATH, where a drive letter
+# would read as a separator; MSYS converts those for cmake on the way through.
 PREFIX=$(winpath "$PREFIX")
 PREFIX=${PREFIX%/}
-# build/ holds what every prefix and target shares: stage1 and the patches,
-# whose sources are shared too.  Everything else goes under
-# build/<prefix name>/<triple>, so a second prefix never wipes the first one's
-# builds; the argument records keep two prefixes of the same name apart.
-topdir=$basedir/build
+# A relative --build-dir starts from the script's directory, the cwd here.
+# Stages cd elsewhere, so it is made absolute.
+case $BUILD_DIR in
+    /*|[A-Za-z]:*) ;;
+    *) BUILD_DIR=$basedir/$BUILD_DIR ;;
+esac
+case $basedir in
+    [A-Za-z]:*) BUILD_DIR=$(winpath "$BUILD_DIR") ;;
+    *) BUILD_DIR=$(unixpath "$BUILD_DIR") ;;
+esac
+BUILD_DIR=${BUILD_DIR%/}
+test -n "$BUILD_DIR" || die "--build-dir: / is the filesystem root"
+# The build directory holds what every prefix and target shares: stage1 and
+# the patches, whose sources are shared too.  Everything else goes under
+# <build-dir>/<prefix name>/<triple>, so a second prefix never wipes the first
+# one's builds; the argument records keep two prefixes of the same name apart.
+topdir=$BUILD_DIR
 stage1=$topdir/stage1-prefix
 pdir=$topdir/${PREFIX##*/}
 case ${PREFIX##*/} in
