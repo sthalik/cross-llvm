@@ -2288,6 +2288,28 @@ check_python_elf() {
     check_needed "$root" "$@"
 }
 
+# configure leaves out a module whose library fails its link check, and make
+# succeeds without it.  verify imports them only after stage3.  $1 is
+# CPython's build directory, the rest are module names; the Makefile holds
+# configure's verdict on each as MODULE_<NAME>_STATE.
+check_python_modules() {
+    local b=$1 bad
+    shift
+    bad=$(awk -v want="$*" '
+        BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) need[toupper(w[i])] = w[i] }
+        /^MODULE_.*_STATE=/ {
+            v = $0; sub(/^[^=]*=/, "", v); sub(/\r$/, "", v)
+            k = $0; sub(/^MODULE_/, "", k); sub(/_STATE=.*/, "", k)
+            if (k in need) {
+                if (v != "yes") bad = bad " " need[k] "=" v
+                delete need[k]
+            }
+        }
+        END { for (k in need) bad = bad " " need[k] "=absent"; print bad }' "$b/Makefile") ||
+        die "python: cannot read $b/Makefile"
+    test -z "$bad" || die "python: configure left out$bad; see $b/config.log"
+}
+
 # CPython for this machine.  The host's configure needs it whatever the
 # host ("the version of the build Python must match"), and stage3 runs
 # LLVM's and lldb's build scripts under it.  The bootstrap compiler sees its
@@ -2543,7 +2565,8 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs sqlite=-lsqlite3 build= py_src
+    local d ldflags record_extra msystem= z=zs sqlite=-lsqlite3 build= py_src \
+        mods='_ctypes zlib _bz2 _lzma _sqlite3'
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -2576,6 +2599,7 @@ stage_python() {
     fi
     if test -f "$pydeps/lib/libssl.a"; then
         ldflags="$ldflags $(sed -n 's/^Libs\.private: *//p' "$pydeps/lib/pkgconfig/libcrypto.pc" | tr -d '\r')"
+        mods="$mods _ssl _hashlib"
         set -- --with-openssl="$d"
     else
         log "python: no OpenSSL for $TARGET, so no ssl module"
@@ -2627,6 +2651,7 @@ stage_python() {
         CXX="clang++ --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib WINDRES="$rc" \
         "$@"
+    check_python_modules "$builddir/python" $mods
     prune_dynload "$builddir/python" "$pyroot"
     if test "$host_os" != mingw; then
         check_python_elf "$pyroot"
