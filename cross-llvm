@@ -2672,6 +2672,9 @@ stage_stage3() {
     # instead of the ELF one (DriverDispatcher.cpp:51-81).
     #
     # A Linux host has no sysroot and no resource compiler.
+    #
+    # ASM gets its own --target: CMake copies none from C, and stage1
+    # defaults to the build machine's triple.
     argv_begin
     set -- $(preset_no_autodeps; preset_no_dylib; preset_libxml2; preset_lldb; \
              preset_host_link "$cflags" "$ldflags"; preset_cross_host "$native") \
@@ -2680,11 +2683,13 @@ stage_stage3() {
         ${sysroot:+"-DCMAKE_SYSROOT=$sysroot"} \
         -DCMAKE_C_COMPILER="$stage1/bin/clang$BUILD_EXE" \
         -DCMAKE_CXX_COMPILER="$stage1/bin/clang++$BUILD_EXE" \
+        -DCMAKE_ASM_COMPILER="$stage1/bin/clang$BUILD_EXE" \
         -DCMAKE_AR="$stage1/bin/llvm-ar$BUILD_EXE" \
         -DCMAKE_RANLIB="$stage1/bin/llvm-ranlib$BUILD_EXE" \
         ${rc:+"-DCMAKE_RC_COMPILER=$stage1/bin/llvm-rc$BUILD_EXE"} \
         -DCMAKE_C_COMPILER_TARGET="$TARGET" \
         -DCMAKE_CXX_COMPILER_TARGET="$TARGET" \
+        -DCMAKE_ASM_COMPILER_TARGET="$TARGET" \
         -DLLVM_ENABLE_PROJECTS="$LLVM_PROJECTS" \
         -DLLVM_TARGETS_TO_BUILD="$stage3_backends" \
         -DLLVM_DEFAULT_TARGET_TRIPLE="$default_target" \
