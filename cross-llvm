@@ -1017,9 +1017,9 @@ autoconf_stage() {
         if test -n "${KEEP:-}" && test "$old" = "$rev"; then
             # Dropping the stamp alone re-runs configure and make over the
             # objects already there, which is all KEEP promises.  A new
-            # commit is wiped anyway: with dependency tracking off, make
-            # rebuilds only objects whose own source changed, and the rest
-            # keep a changed header's old struct layout.
+            # commit is wiped anyway: an object's depfile lists the headers
+            # it included, and a Makefile.am change to its flags rebuilds
+            # nothing.
             log "$name: configure arguments or sources changed, reconfiguring in place (KEEP is set)"
             rm -f -- "$b/.done"
         else
@@ -1213,7 +1213,6 @@ stage_crt() {
         $t_crt \
         --with-default-msvcrt="$DEFAULT_MSVCRT" \
         --enable-silent-rules \
-        --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
@@ -1414,9 +1413,7 @@ stage_winpthreads() {
     log "stage2: winpthreads"
     test -x "$stage1/bin/clang$EXE" ||
         die "stage1 is not built; a bare CC=clang would resolve elsewhere on PATH"
-    # The MXCSR copy from stage_libcxx, for pthread_create.  mxcsr goes last:
-    # with dependency tracking off, a KEEP rebuild recompiles only thread.c,
-    # and the objects it keeps still use the old member offsets.  A tree whose
+    # The MXCSR copy from stage_libcxx, for pthread_create.  A tree whose
     # pthread_create saves the creator's fenv_t needs none of it: fesetenv
     # restores MXCSR, FTZ and DAZ included, and the x87 control word.
     grep -qF 'fegetenv (&tv->fenv)' \
@@ -1460,7 +1457,6 @@ PATCH
         --libdir="$sysroot/lib" \
         --enable-static --disable-shared \
         --enable-silent-rules \
-        --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
@@ -1481,7 +1477,6 @@ stage_tools() {
         --host="$TARGET" \
         --prefix="$PREFIX" \
         --enable-silent-rules \
-        --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
@@ -1500,7 +1495,6 @@ stage_tools() {
         --target="$default_target" \
         --prefix="$PREFIX" \
         --enable-silent-rules \
-        --disable-dependency-tracking \
         CFLAGS="-g -O3" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
@@ -1853,7 +1847,6 @@ pydeps_libffi() {
         --disable-docs \
         --disable-multi-os-directory \
         --enable-silent-rules \
-        --disable-dependency-tracking \
         CFLAGS=-O2 \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib NM=llvm-nm DLLTOOL=llvm-dlltool \
