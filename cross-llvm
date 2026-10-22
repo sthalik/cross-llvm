@@ -244,8 +244,8 @@ optname() { printf '%s' "$1" | tr 'A-Z_' 'a-z-'; }
 varname() { printf '%s' "${1#--}" | tr 'a-z-' 'A-Z_'; }
 
 # Short options only where the surrounding tools agree on a letter: -j/-h from
-# make and ninja, -k reused for KEEP. --prefix and --target stay long-only.
-SHORTS="j:JOBS k:KEEP"
+# make and ninja, -k reused for KEEP, -t for --target. --prefix stays long-only.
+SHORTS="j:JOBS k:KEEP t:TARGET"
 
 shortvar() {
     local kv
@@ -293,6 +293,8 @@ usage() {
             printf '  %s--%s\n' "$(shortof "$n")" "$(optname "$n")"
         fi
     done
+    printf '\n--target takes a comma-separated list of arches or their aliases,\n'
+    printf 'or all.  --help-targets lists them.\n'
 }
 
 # It has to be the util-linux getopt: the BSD one has no --long and does not
@@ -308,6 +310,8 @@ unset getopt_rc
 opt_spec=help
 opt_short=h
 for opt_n in $OPTS; do opt_spec="$opt_spec,$(optname "$opt_n"):"; done
+# --targets: a spelling of --target that --help leaves out.
+opt_spec="$opt_spec,targets:"
 for opt_n in $FLAGS; do opt_spec="$opt_spec,$(optname "$opt_n")"; done
 for opt_n in $BOOLS; do
     opt_o=$(optname "$opt_n")
@@ -337,6 +341,7 @@ while :; do
                --without-*)
                    opt_n=WITH_$(printf '%s' "${1#--without-}" | tr 'a-z-' 'A-Z_')
                    opt_v=0 ;;
+               --targets) opt_n=TARGET ;;
                --*) opt_n=$(varname "$1") ;;
                *) opt_n=$(shortvar "${1#-}") ;;
            esac
@@ -532,6 +537,7 @@ EOF
     printf 'it is absent or, for the prefix, not native here.\n'
     printf -- '--target defaults to x86_64, --host to this machine%s.\n' \
         "${build_arch:+ ($build_arch)}"
+    printf -- '--target=all names every arch above.\n'
 }
 
 # --help-targets comes before the parse, so a bad --target cannot stop it.
@@ -555,6 +561,11 @@ host_arch=$row_arch host_triple=$row_arch-w64-mingw32 host_backend=$row_backend
 host_machine=$row_machine host_machine_value=$row_machine_value
 host_processor=$row_processor
 
+# all is every table arch, in table order, which keeps x86_64 the default.
+if test "$TARGET" = all; then
+    TARGET=$(target_table | while IFS=' ' read -r opt_n opt_v; do printf '%s,' "$opt_n"; done)
+    TARGET=${TARGET%,}
+fi
 # Checked on the raw string: IFS splitting drops a trailing empty field.
 case $TARGET in
     ''|,*|*,|*,,*) die "--target: empty element in '$TARGET'" ;;
