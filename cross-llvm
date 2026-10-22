@@ -2475,7 +2475,9 @@ pydeps_zlib() {
 }
 
 # bzip2 1.0.8 has only a Makefile hardwired to gcc and a Unix install, so
-# its seven library sources are compiled here.
+# its seven library sources are compiled here, on every run.  clang 23 puts
+# the time in a COFF object's header unless told not to, and stage_python's
+# record checksums this archive.
 pydeps_bzip2() {
     local b=$builddir/bzip2 f
     need install
@@ -2484,6 +2486,7 @@ pydeps_bzip2() {
     mkdir -p -- "$b" "$pydeps/lib" "$pydeps/include"
     for f in blocksort huffman crctable randtable compress decompress bzlib; do
         run clang --target="$TARGET" -O2 ${pic:+-fPIC} -D_FILE_OFFSET_BITS=64 \
+            -mno-incremental-linker-compatible \
             -c "$BZIP2_SRC/$f.c" -o "$b/$f.o"
     done
     run llvm-ar rcs "$b/libbz2.a" "$b"/*.o
