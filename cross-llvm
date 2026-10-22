@@ -1136,10 +1136,14 @@ preset_host_compiler() {
 }
 
 # Static only. Anything shared here would put libc++.dll straight back.
+# ASSERTIONS defaults ON, which builds Release with -D_DEBUG -UNDEBUG: the
+# asserts and the LIBUNWIND_PRINT_* tracing then land in every program that
+# unwinds.
 preset_libunwind_static() {
     printf '%s\n' \
         -DLIBUNWIND_ENABLE_SHARED=OFF \
         -DLIBUNWIND_ENABLE_STATIC=ON \
+        -DLIBUNWIND_ENABLE_ASSERTIONS=OFF \
         -DLIBUNWIND_USE_COMPILER_RT=ON
 }
 
@@ -1149,11 +1153,13 @@ preset_libunwind_static() {
 # its own stage, so OFF, which changes linking only -- no compiled code -- and
 # the final link gets libunwind from -unwindlib.  GCC_S_LIB is pinned because
 # OFF is the branch that would otherwise probe for -lgcc_s.  A Linux or
-# FreeBSD host's libc++ keeps the pthread API.
+# FreeBSD host's libc++ keeps the pthread API.  ASSERTIONS as in
+# preset_libunwind_static.
 preset_libcxx_static() {
     printf '%s\n' \
         -DLIBCXXABI_ENABLE_SHARED=OFF \
         -DLIBCXXABI_ENABLE_STATIC=ON \
+        -DLIBCXXABI_ENABLE_ASSERTIONS=OFF \
         -DLIBCXX_ENABLE_SHARED=OFF \
         -DLIBCXX_ENABLE_STATIC=ON \
         -DLIBCXXABI_USE_COMPILER_RT=ON \
