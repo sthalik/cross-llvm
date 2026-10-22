@@ -1005,7 +1005,7 @@ cmake_stage() {
 autoconf_stage() {
     local name=$1 src=$2 witness=$3
     shift 3
-    local b=$builddir/$name saved=$builddir/.args-$name rev \
+    local b=$builddir/$name saved=$builddir/.args-$name rev old= \
         sh=${configure_with:-$SH} script=${configure_script:-configure}
 
     mkdir -p -- "$builddir"
@@ -1013,12 +1013,18 @@ autoconf_stage() {
     printf '%s\n' "$rev" "$@" ${record_extra:+"$record_extra"} > "$saved.new"
     git -C "$src" diff --no-ext-diff HEAD -- . >> "$saved.new" 2>/dev/null || :
     if test -d "$b" && ! cmp -s "$saved.new" "$saved"; then
-        if test -n "${KEEP:-}"; then
+        test -f "$saved" && read -r old < "$saved" || :
+        if test -n "${KEEP:-}" && test "$old" = "$rev"; then
             # Dropping the stamp alone re-runs configure and make over the
-            # objects already there, which is all KEEP promises.
+            # objects already there, which is all KEEP promises.  A new
+            # commit is wiped anyway: with dependency tracking off, make
+            # rebuilds only objects whose own source changed, and the rest
+            # keep a changed header's old struct layout.
             log "$name: configure arguments or sources changed, reconfiguring in place (KEEP is set)"
             rm -f -- "$b/.done"
         else
+            test -z "${KEEP:-}" ||
+                log "$name: the source commit changed, which KEEP does not cover"
             log "$name: configure arguments or sources changed, removing $b"
             rm -rf -- "$b"
         fi
