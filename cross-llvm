@@ -20,12 +20,12 @@
 #           sysroot, or for a Linux or FreeBSD host against this machine's
 #           libc, with hostrt's runtimes linked statically.
 #
-# --lto covers libc++abi, libc++, winpthreads and libomp.  The CRT and libunwind
-# are always native, for the reasons stage_crt and stage_libunwind give.  A
-# Linux or FreeBSD host gets two libc++: stage1's own is native, and stage3
-# links a --lto copy.  compiler-rt forces -fno-lto on itself
-# (AddCompilerRT.cmake:179-185).  stage3 is native because each of its 149
-# executables statically links all of LLVM.  Under -flto every one of them
+# --lto covers libc++, winpthreads and libomp.  libc++abi, the CRT and
+# libunwind are always native, for the reasons stage_libcxx, stage_crt and
+# stage_libunwind give.  A Linux or FreeBSD host gets two libc++: stage1's own
+# is native, and stage3 links a --lto copy.  compiler-rt forces -fno-lto on
+# itself (AddCompilerRT.cmake:179-185).  stage3 is native because each of its
+# 149 executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
 #
 # lldb gets Python when lldb is in --llvm-projects and --with-python is on.
