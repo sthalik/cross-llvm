@@ -48,8 +48,10 @@
 # PATH.  --help-targets lists the arches.
 #
 # Usage: ./cross-llvm [option...] [stage...]   (--help lists the options)
-# Env:   CC and CXX name the bootstrap compiler, clang or gcc; every option
-#        also reads $NAME
+# Env:   CC and CXX name the bootstrap compiler, clang, gcc or MSVC's cl; every
+#        option also reads $NAME.  cl builds stage1 and a cross host's native
+#        tools, and needs --without-python: swig and buildpython are autoconf
+#        builds.
 
 command set -o pipefail 2>/dev/null || :
 set -eu
@@ -58,7 +60,7 @@ set -eu
 # read first: they name the compiler that builds stage1, before there is one.
 bootstrap_cc=${CC:-cc}
 bootstrap_cxx=${CXX:-c++}
-bootstrap_clang=
+bootstrap_clang= bootstrap_msvc=
 unset CC CXX CPP LD AR RANLIB NM STRIP RC CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
 
 ##### helpers ################################################################
@@ -111,6 +113,29 @@ compiler_path() {
 target_if() {
     printf '#if !(%s)\n#error no\n#endif\n' "$1" |
         "$2" --target="$TARGET" -E -x c - >/dev/null 2>&1
+}
+
+# The table arch compiler $1 targets when it is MSVC's cl, nothing for any other
+# compiler, ARM64EC included, which has no table row. cl reads no source from
+# stdin, so the probe is a file.
+msvc_arch() {
+    local f=$topdir/.msvc-probe.c
+    mkdir -p -- "$topdir"
+    cat > "$f" <<'C'
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(_M_ARM64EC)
+#if defined(_M_X64)
+x86_64
+#elif defined(_M_IX86)
+i686
+#elif defined(_M_ARM64)
+aarch64
+#elif defined(_M_ARM)
+armv7
+#endif
+#endif
+C
+    "$1" -nologo -EP "$f" 2>/dev/null | tr -d '\r' |
+        grep -E '^(x86_64|i686|aarch64|armv7)$' || :
 }
 
 # cmake needs SeCreateSymbolicLinkPrivilege for LLVM_USE_SYMLINKS and gives up
@@ -344,7 +369,8 @@ usage() {
     printf 'Linux machine, or freebsd on a FreeBSD one.  Default: this machine.\n'
     printf '\nCC and CXX name the compiler for what runs during the build: stage1,\n'
     printf 'swig, the build Python, and native tools for another --host.  Default\n'
-    printf 'cc and c++.\n'
+    printf 'cc and c++.  cl, from MSVC, builds stage1 and the native tools, and\n'
+    printf -- 'needs --without-python.\n'
 }
 
 # It has to be the util-linux getopt: the BSD one has no --long and does not
@@ -583,7 +609,17 @@ if test -x "$stage1/bin/clang$BUILD_EXE"; then
     build_triple=$("$stage1/bin/clang$BUILD_EXE" --no-default-config -print-target-triple) ||
         die "$stage1/bin/clang$BUILD_EXE does not run"
 elif command -v -- "$bootstrap_cc" >/dev/null 2>&1; then
-    build_triple=$("$bootstrap_cc" -dumpmachine) || die "$bootstrap_cc -dumpmachine failed"
+    # cl is asked first: it has no -dumpmachine and prints errors for it.
+    opt_a=
+    if test "$build_os" = windows; then
+        opt_a=$(msvc_arch "$bootstrap_cc")
+    fi
+    if test -n "$opt_a"; then
+        build_triple=$opt_a-pc-windows-msvc
+    else
+        build_triple=$("$bootstrap_cc" -dumpmachine) || die "$bootstrap_cc -dumpmachine failed"
+    fi
+    unset opt_a
 fi
 case $build_os:$build_triple in
     windows:*-windows-*|windows:*-mingw32*)
@@ -829,7 +865,7 @@ machine_runs() {
         return 0
     fi
     if test -z "${machine_probe:-}"; then
-        need "$bootstrap_cc"
+        resolve_bootstrap
         mkdir -p -- "$d"
         cat > "$d/probe.c" <<'C'
 #include <windows.h>
@@ -851,7 +887,12 @@ int main(int argc, char **argv)
     return (attrs & 1) ? 0 : 1; /* UserEnabled */
 }
 C
-        run "$bootstrap_cc" -O2 "$d/probe.c" -o "$d/probe$BUILD_EXE"
+        if test -n "$bootstrap_msvc"; then
+            run "$bootstrap_cc" -nologo -O2 "$d/probe.c" \
+                "-Fo$(winpath "$d/probe.obj")" "-Fe$(winpath "$d/probe$BUILD_EXE")"
+        else
+            run "$bootstrap_cc" -O2 "$d/probe.c" -o "$d/probe$BUILD_EXE"
+        fi
         machine_probe=$d/probe$BUILD_EXE
     fi
     machine_rc=0
@@ -1078,8 +1119,16 @@ preset_static_link() {
 # -rtlib, -unwindlib, -stdlib and lld are clang spellings; gcc has -static.
 # Off Windows nothing is static: programs built for this machine stay on it.
 # lld is there for link speed, and gcc takes -fuse-ld=lld as well.
+# cl gets the static CRT that LLVM's own MSVC builds use
+# (llvm/CMakeLists.txt:907) and nothing else: link.exe ignores -static with
+# LNK4044, and CMake's default flags carry the -EH and -GR that
+# HandleLLVMOptions.cmake replaces.
 preset_bootstrap_link() {
     local ldflags=-static
+    if test -n "$bootstrap_msvc"; then
+        printf '%s\n' -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        return 0
+    fi
     if test "$build_os" != windows; then
         test -z "$system_lld" || printf '%s\n' -DLLVM_USE_LINKER=lld
         ldflags=
@@ -1351,7 +1400,8 @@ autoreconf_state() {
 
 ##### stages #################################################################
 
-# CC and CXX as paths, and bootstrap_clang set when they are clang.
+# CC and CXX as paths, bootstrap_msvc set when they are cl and bootstrap_clang
+# when they are clang.
 resolve_bootstrap() {
     test -z "${bootstrap_resolved:-}" || return 0
     need "$bootstrap_cc" "$bootstrap_cxx"
@@ -1360,7 +1410,9 @@ resolve_bootstrap() {
     # __clang__ is the exact predicate for preset_bootstrap_link's flags. A
     # --version grep misses clang-derived compilers whose banner names their
     # own vendor.
-    if printf '#ifndef __clang__\n#error no\n#endif\n' |
+    if test "$build_os" = windows && test -n "$(msvc_arch "$bootstrap_cc")"; then
+        bootstrap_msvc=1
+    elif printf '#ifndef __clang__\n#error no\n#endif\n' |
             "$bootstrap_cc" -E -x c - >/dev/null 2>&1; then
         bootstrap_clang=1
     fi
@@ -1372,7 +1424,7 @@ stage_stage1() {
     local builddir=$topdir
     log "stage1: native clang+lld, no LTO"
     resolve_bootstrap
-    log "stage1: bootstrap $bootstrap_cc${bootstrap_clang:+ (clang)}"
+    log "stage1: bootstrap $bootstrap_cc${bootstrap_clang:+ (clang)}${bootstrap_msvc:+ (msvc)}"
     checkout "$LLVM_SRC" https://github.com/llvm/llvm-project "$LLVM_COMMIT"
     resolve_resource_dirs
     # No DEFAULT_SYSROOT: one stage1 serves every target, so the sysroot comes
@@ -4209,6 +4261,11 @@ fi
 if test "$host_os" != mingw && ! requested hostrt &&
         { test -n "$host_stages_requested" || requested links; }; then
     check_hostrt
+fi
+if python_enabled && { requested swig || requested buildpython; }; then
+    resolve_bootstrap
+    test -z "$bootstrap_msvc" ||
+        die "$bootstrap_cc cannot build swig or buildpython, which are autoconf builds; pass --without-python"
 fi
 if test -n "$stage3_requested"; then
     check_backend_drop
