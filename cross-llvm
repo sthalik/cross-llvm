@@ -888,7 +888,9 @@ int main(int argc, char **argv)
 }
 C
         if test -n "$bootstrap_msvc"; then
-            run "$bootstrap_cc" -nologo -O2 "$d/probe.c" \
+            # MSYS2 reads -FoD:/dev/x as a ':'-separated path list and
+            # rewrites the part after the colon, so conversion is off here.
+            MSYS2_ARG_CONV_EXCL='*' run "$bootstrap_cc" -nologo -O2 "$(winpath "$d/probe.c")" \
                 "-Fo$(winpath "$d/probe.obj")" "-Fe$(winpath "$d/probe$BUILD_EXE")"
         else
             run "$bootstrap_cc" -O2 "$d/probe.c" -o "$d/probe$BUILD_EXE"
