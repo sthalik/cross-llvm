@@ -458,7 +458,7 @@ esac
 
 # Unset only: an explicit --target= is an error, caught by the list parse.
 : "${TARGET=x86_64}"
-: "${LLVM_VERSION:=23.1.4}"
+: "${LLVM_VERSION:=23.1.5}"
 : "${LLVM_COMMIT:=llvmorg-$LLVM_VERSION}"
 if test "$build_os" = windows; then
     : "${PREFIX:=d:/dev/llvm-VERSION}"
