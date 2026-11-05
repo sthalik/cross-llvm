@@ -798,7 +798,7 @@ elif test "$host_os" = mingw && test -f "$PREFIX/bin/clang$HOST_EXE"; then
 fi
 
 # Runs $@ under env -i with what stage_verify sets up; it says why.  On
-# Windows PATH, TMP and SYSTEMROOT, so only stage_verify calls it there.
+# Windows PATH, TMP, TEMP and SYSTEMROOT, so only stage_verify calls it there.
 # Elsewhere PATH, HOME and wine's settings; the program, the first argument
 # that is not NAME=value, runs through wine when it is a PE file.  The DLL
 # overrides stop wine offering to install Mono and Gecko, and loading
@@ -807,7 +807,7 @@ fi
 clean_env() {
     local n=$# a found=
     if test "$build_os" = windows; then
-        env -i "$clean" "$tmp" SYSTEMROOT='C:\Windows' "$@"
+        env -i "$clean" "$tmp" "TEMP=${tmp#TMP=}" SYSTEMROOT='C:\Windows' "$@"
         return
     fi
     # Rotates $@ once, putting $wine in front of the program.
@@ -3247,7 +3247,8 @@ stage_verify() {
     #
     # TMP has to be handed through: env -i drops it, GetTempPath then falls back
     # to the Windows directory, and clang dies with "unable to make temporary
-    # file". A DOS path, because the process reading it is native.
+    # file". A DOS path, because the process reading it is native.  widl reads
+    # TEMP alone on Windows (tools.h:432-433), so clean_env sets both.
     #
     # Under wine the DLL search path is WINEPATH, ahead of the system
     # directories.  Z: is wine's drive for /.
