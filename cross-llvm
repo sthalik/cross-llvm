@@ -1264,15 +1264,14 @@ apply_patch() {
     local dir=$1 name=$2 p=$topdir/patches/$2.patch
     mkdir -p -- "$topdir/patches"
     cat > "$p.new"
-    if (cd -- "$dir" && git apply --reverse --check "$p.new") 2>/dev/null; then
-        mv -f -- "$p.new" "$p"
-        return 0
-    fi
-    if test -f "$p" &&
+    if test -f "$p" && ! cmp -s -- "$p" "$p.new" &&
             (cd -- "$dir" && git apply --reverse --check "$p") 2>/dev/null; then
         log "$name: reversing the previous version"
         (cd -- "$dir" && run git apply --reverse "$p") ||
             die "$name: cannot reverse $p"
+    elif (cd -- "$dir" && git apply --reverse --check "$p.new") 2>/dev/null; then
+        mv -f -- "$p.new" "$p"
+        return 0
     fi
     (cd -- "$dir" && run git apply "$p.new") ||
         die "$name no longer applies to $dir; update the diff in $self," \
