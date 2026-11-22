@@ -1462,6 +1462,7 @@ stage_stage1() {
         -DCLANG_DEFAULT_RTLIB=compiler-rt \
         -DCLANG_DEFAULT_UNWINDLIB=libunwind \
         -DCLANG_DEFAULT_CXX_STDLIB=libc++ \
+        -DCLANG_ENABLE_CIR=OFF \
         ${zlib:+"$zlib"}
     argv_end
     cmake_stage stage1 "$LLVM_SRC/llvm" "$@"
@@ -3044,6 +3045,7 @@ PATCH
         -DCLANG_DEFAULT_RTLIB=compiler-rt \
         -DCLANG_DEFAULT_UNWINDLIB=libunwind \
         -DCLANG_DEFAULT_CXX_STDLIB=libc++ \
+        -DCLANG_ENABLE_CIR=OFF \
         ${zlib:+"$zlib"}
     argv_end
     cmake_stage llvm "$LLVM_SRC/llvm" "$@"
