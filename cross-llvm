@@ -65,7 +65,7 @@ unset CC CXX CPP LD AR RANLIB NM STRIP RC CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
 
 ##### helpers ################################################################
 
-self=$(basename -- "$0")
+self=${0##*/}
 
 die() { printf '%s: %s\n' "$self" "$*" >&2; exit 1; }
 log() { printf '\033[1m==> %s\033[22m\n' "$*" >&2; }
@@ -293,8 +293,18 @@ case $0 in
     -*) self_path=./$0 ;;
     *) self_path=$0 ;;
 esac
-cd -- "$(dirname -- "$(realpath "$self_path")")"
+# Command substitutions fork, which is slow on MSYS2, so this takes none unless
+# the script is a symlink: --help runs this far.
+if test -L "$self_path"; then
+    self_path=$(realpath "$self_path")
+fi
+case $self_path in
+    */*) self_dir=${self_path%/*} ;;
+    *) self_dir=. ;;
+esac
+cd -P -- "${self_dir:-/}"
 basedir=$PWD
+unset self_path self_dir
 
 stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthreads hostrt tools sanitizers openmp libxml2 pydeps python lcov stage3 links config verify"
 
@@ -310,7 +320,24 @@ FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
 BOOLS="WITH_LIBXML2 WITH_PYTHON"
 
-optname() { printf '%s' "$1" | tr 'A-Z_' 'a-z-'; }
+# Sets optname_out to $1 lowercased, with _ as -.  No $(...) and no tr: a fork
+# per option made --help take seconds on MSYS2.
+optname() {
+    local rest=$1 c
+    optname_out=
+    while test -n "$rest"; do
+        c=${rest%"${rest#?}"}
+        rest=${rest#?}
+        case $c in
+            A) c=a ;; B) c=b ;; C) c=c ;; D) c=d ;; E) c=e ;; F) c=f ;;
+            G) c=g ;; H) c=h ;; I) c=i ;; J) c=j ;; K) c=k ;; L) c=l ;;
+            M) c=m ;; N) c=n ;; O) c=o ;; P) c=p ;; Q) c=q ;; R) c=r ;;
+            S) c=s ;; T) c=t ;; U) c=u ;; V) c=v ;; W) c=w ;; X) c=x ;;
+            Y) c=y ;; Z) c=z ;; _) c=- ;;
+        esac
+        optname_out=$optname_out$c
+    done
+}
 varname() { printf '%s' "${1#--}" | tr 'a-z-' 'A-Z_'; }
 
 # Short options only where the surrounding tools agree on a letter: -j/-h from
@@ -328,15 +355,16 @@ shortvar() {
     return 1
 }
 
+# Sets shortof_out to the "-j, " column for variable $1, or blanks of its width.
 shortof() {
     local kv
     for kv in $SHORTS; do
         if test "${kv#*:}" = "$1"; then
-            printf -- '-%s, ' "${kv%%:*}"
+            shortof_out="-${kv%%:*}, "
             return 0
         fi
     done
-    printf '    '
+    shortof_out='    '
 }
 
 usage() {
@@ -346,21 +374,27 @@ usage() {
     printf '  -h, --help\n'
     for n in $OPTS; do
         eval "v=\${$n-}"
+        shortof "$n"
+        optname "$n"
         printf '  %s--%-22s %s\n' \
-            "$(shortof "$n")" "$(optname "$n")=VALUE" "${v:+[$v]}"
+            "$shortof_out" "$optname_out=VALUE" "${v:+[$v]}"
     done
     for n in $BOOLS; do
         eval "v=\${$n-}"
-        o=$(optname "$n")
+        shortof "$n"
+        optname "$n"
+        o=$optname_out
         printf '  %s--%-22s %s\n' \
-            "$(shortof "$n")" "$o / --${o%%-*}out-${o#*-}" "${v:+[$v]}"
+            "$shortof_out" "$o / --${o%%-*}out-${o#*-}" "${v:+[$v]}"
     done
     for n in $FLAGS; do
         eval "v=\${$n-}"
+        shortof "$n"
+        optname "$n"
         if test -n "$v"; then
-            printf '  %s--%-22s [%s]\n' "$(shortof "$n")" "$(optname "$n")" "$v"
+            printf '  %s--%-22s [%s]\n' "$shortof_out" "$optname_out" "$v"
         else
-            printf '  %s--%s\n' "$(shortof "$n")" "$(optname "$n")"
+            printf '  %s--%s\n' "$shortof_out" "$optname_out"
         fi
     done
     printf '\n--target takes a comma-separated list of arches or their aliases,\n'
@@ -373,49 +407,62 @@ usage() {
     printf -- 'needs --without-python.\n'
 }
 
-# It has to be the util-linux getopt: the BSD one has no --long and does not
-# quote what it prints, which would split every path holding a space.
-# FreeBSD's own comes first on PATH there, and misc/getopt installs the
-# util-linux one into /usr/local/bin.
-# Not $(getopt -T; echo $?): dash applies set -e inside a command substitution
-# even when the enclosing command is tested, so the subshell dies before echo.
-getopt=
-for opt_v in "$(command -v getopt || :)" /usr/local/bin/getopt; do
-    test -n "$opt_v" || continue
-    getopt_rc=0
-    "$opt_v" -T >/dev/null 2>&1 || getopt_rc=$?
-    if test "$getopt_rc" = 4; then
-        getopt=$opt_v
-        break
-    fi
-done
-test -n "$getopt" || die "no util-linux enhanced getopt on PATH or in /usr/local/bin"
-unset getopt_rc opt_v
+# A lone -h or --help skips getopt: finding it and running it cost several
+# process spawns, seconds on MSYS2.  getopt would have printed these two words.
+if test $# -eq 1 && { test "$1" = -h || test "$1" = --help; }; then
+    set -- -h --
+else
+    # It has to be the util-linux getopt: the BSD one has no --long and does not
+    # quote what it prints, which would split every path holding a space.
+    # FreeBSD's own comes first on PATH there, and misc/getopt installs the
+    # util-linux one into /usr/local/bin.
+    # Not $(getopt -T; echo $?): dash applies set -e inside a command substitution
+    # even when the enclosing command is tested, so the subshell dies before echo.
+    getopt=
+    for opt_v in "$(command -v getopt || :)" /usr/local/bin/getopt; do
+        test -n "$opt_v" || continue
+        getopt_rc=0
+        "$opt_v" -T >/dev/null 2>&1 || getopt_rc=$?
+        if test "$getopt_rc" = 4; then
+            getopt=$opt_v
+            break
+        fi
+    done
+    test -n "$getopt" || die "no util-linux enhanced getopt on PATH or in /usr/local/bin"
+    unset getopt_rc opt_v
 
-opt_spec=help
-opt_short=h
-for opt_n in $OPTS; do opt_spec="$opt_spec,$(optname "$opt_n"):"; done
-# --targets and --build: spellings of --target and --build-dir that --help
-# leaves out.  Autoconf's --build, this machine's triple, has no option here:
-# the bootstrap compiler tells it.
-opt_spec="$opt_spec,targets:,build:"
-for opt_n in $FLAGS; do opt_spec="$opt_spec,$(optname "$opt_n")"; done
-for opt_n in $BOOLS; do
-    opt_o=$(optname "$opt_n")
-    opt_spec="$opt_spec,$opt_o,${opt_o%%-*}out-${opt_o#*-}"
-done
-for opt_n in $SHORTS; do
-    case " $FLAGS " in
-        *" ${opt_n#*:} "*) opt_short="$opt_short${opt_n%%:*}" ;;
-        *) opt_short="$opt_short${opt_n%%:*}:" ;;
-    esac
-done
-opt_parsed=$("$getopt" -o "$opt_short" --long "$opt_spec" -n "$self" -- "$@") || {
-    printf 'try: %s --help\n' "$self" >&2
-    exit 2
-}
-eval set -- "$opt_parsed"
-unset opt_spec opt_short opt_parsed opt_n opt_o
+    opt_spec=help
+    opt_short=h
+    for opt_n in $OPTS; do
+        optname "$opt_n"
+        opt_spec="$opt_spec,$optname_out:"
+    done
+    # --targets and --build: spellings of --target and --build-dir that --help
+    # leaves out.  Autoconf's --build, this machine's triple, has no option here:
+    # the bootstrap compiler tells it.
+    opt_spec="$opt_spec,targets:,build:"
+    for opt_n in $FLAGS; do
+        optname "$opt_n"
+        opt_spec="$opt_spec,$optname_out"
+    done
+    for opt_n in $BOOLS; do
+        optname "$opt_n"
+        opt_o=$optname_out
+        opt_spec="$opt_spec,$opt_o,${opt_o%%-*}out-${opt_o#*-}"
+    done
+    for opt_n in $SHORTS; do
+        case " $FLAGS " in
+            *" ${opt_n#*:} "*) opt_short="$opt_short${opt_n%%:*}" ;;
+            *) opt_short="$opt_short${opt_n%%:*}:" ;;
+        esac
+    done
+    opt_parsed=$("$getopt" -o "$opt_short" --long "$opt_spec" -n "$self" -- "$@") || {
+        printf 'try: %s --help\n' "$self" >&2
+        exit 2
+    }
+    eval set -- "$opt_parsed"
+    unset opt_spec opt_short opt_parsed opt_n opt_o
+fi
 
 while :; do
     case "$1" in
@@ -489,7 +536,12 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${LTO:=ON}"
 : "${WITH_LIBXML2:=1}"
 : "${WITH_PYTHON:=1}"
-: "${JOBS:=$(nproc 2>/dev/null || echo 4)}"
+# Windows sets NUMBER_OF_PROCESSORS in every process; nproc is a fork, and it
+# also honours an affinity mask, which this does not.
+case $build_os in
+    windows) : "${JOBS:=${NUMBER_OF_PROCESSORS:-4}}" ;;
+    *) : "${JOBS:=$(nproc 2>/dev/null || echo 4)}" ;;
+esac
 # One lld can outweigh a whole compile: each of stage3's 149 tools statically
 # links all of LLVM.  This only sets a ninja JOB_POOL_LINK, so it changes no
 # compile flag and an in-place reconfigure picks it up.
