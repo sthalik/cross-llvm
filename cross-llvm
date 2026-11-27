@@ -505,7 +505,7 @@ esac
 
 # Unset only: an explicit --target= is an error, caught by the list parse.
 : "${TARGET=x86_64}"
-: "${LLVM_VERSION:=23.1.5}"
+: "${LLVM_VERSION:=23.1.6}"
 : "${LLVM_COMMIT:=llvmorg-$LLVM_VERSION}"
 if test "$build_os" = windows; then
     : "${PREFIX:=d:/dev/llvm-VERSION}"
@@ -517,19 +517,19 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${LLVM_PROJECTS:=clang;lld;lldb;polly}"
 : "${MINGW_COMMIT:=master}"
 : "${LIBXML2_COMMIT:=master}"
-: "${LCOV_COMMIT:=v2.5}"
+: "${LCOV_COMMIT:=v2.6}"
 # msys2's fork carries the MinGW port; its mingw-v3.14.9 branch was created
 # without the port's commits.
-: "${PYTHON_COMMIT:=mingw-v3.14.8}"
+: "${PYTHON_COMMIT:=mingw-v3.14.10}"
 # Upstream, for a host other than Windows, where the fork does not build.
 # Same version as PYTHON_COMMIT: one build Python serves both.
-: "${CPYTHON_COMMIT:=v3.14.8}"
+: "${CPYTHON_COMMIT:=v3.14.10}"
 : "${SWIG_COMMIT:=v4.5.1}"
-: "${LIBFFI_COMMIT:=v3.5.2}"
-: "${ZLIB_COMMIT:=v1.3.2}"
+: "${LIBFFI_COMMIT:=v3.8.1}"
+: "${ZLIB_COMMIT:=v1.4}"
 : "${XZ_COMMIT:=v5.8.4}"
 # The LTS branch, which CPython's docs recommend.
-: "${OPENSSL_COMMIT:=openssl-3.5.9}"
+: "${OPENSSL_COMMIT:=openssl-4.1.0}"
 : "${BZIP2_COMMIT:=bzip2-1.0.8}"
 : "${DEFAULT_MSVCRT:=ucrt}"
 : "${DEFAULT_WIN32_WINNT:=0x0A00}"
@@ -2764,6 +2764,9 @@ stage_python() {
         LIBLZMA_CFLAGS="-I$d/include -DLZMA_API_STATIC" LIBLZMA_LIBS="-L$d/lib -llzma" \
         py_cv_module__sqlite3=n/a \
         LDFLAGS="$ldflags" \
+        CFLAGS="-DOPENSSL_NO_SSL3 -DOPENSSL_NO_SSL3_METHOD \
+                -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_METHOD \
+                -DOPENSSL_NO_TLS1_1 -DOPENSSL_NO_TLS1_1_METHOD -DOPENSSL_NO_TLS1_2_METHOD" \
         CC="clang --target=$TARGET" \
         CXX="clang++ --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib WINDRES="$rc" \
