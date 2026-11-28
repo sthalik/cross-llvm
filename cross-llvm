@@ -3300,6 +3300,35 @@ diff --git a/lld/COFF/Writer.h b/lld/COFF/Writer.h
  public:
 PATCH
     fi
+    # A libcall such as memcpy is emitted without its IR declaration, so lld routes it through an import thunk.
+    # -mllvm -x86-dllimport-libcalls=memcpy,memset calls the listed functions through their __imp_ pointers.
+    apply_patch "$LLVM_SRC" x86-dllimport-libcalls <<'PATCH'
+diff --git a/llvm/lib/Target/X86/X86ISelLowering.cpp b/llvm/lib/Target/X86/X86ISelLowering.cpp
+--- a/llvm/lib/Target/X86/X86ISelLowering.cpp
++++ b/llvm/lib/Target/X86/X86ISelLowering.cpp
+@@ -19737,6 +19737,11 @@ X86TargetLowering::LowerBlockAddress(SDValue Op, SelectionDAG &DAG) const {
+   return Result;
+ }
+
++static cl::list<std::string> DLLImportLibcalls(
++    "x86-dllimport-libcalls", cl::CommaSeparated, cl::Hidden,
++    cl::desc("On COFF, call these runtime library functions through their "
++             "__imp_ pointers"));
++
+ /// Creates target global address or external symbol nodes for calls or
+ /// other uses.
+ SDValue X86TargetLowering::LowerGlobalOrExternal(SDValue Op, SelectionDAG &DAG,
+@@ -19762,6 +19767,9 @@ SDValue X86TargetLowering::LowerGlobalOrExternal(SDValue Op, SelectionDAG &DAG,
+     OpFlags = Subtarget.classifyGlobalFunctionReference(GV, Mod);
+   else
+     OpFlags = Subtarget.classifyGlobalReference(GV, Mod);
++  if (ExternalSym && Subtarget.isTargetCOFF() &&
++      is_contained(DLLImportLibcalls, ExternalSym))
++    OpFlags = X86II::MO_DLLIMPORT;
+   bool HasPICReg = isGlobalRelativeToPICBase(OpFlags);
+   bool NeedsLoad = isGlobalStubReference(OpFlags);
+
+PATCH
     # A FreeBSD host's lld reads base's crt objects too; see stage_stage1.
     # preset_no_autodeps turns zlib off, so this goes last.
     if test "$host_os" = freebsd; then
