@@ -3919,6 +3919,16 @@ IDL
          esac
      done
 
+     if test -n "$sse"; then
+         log "verify: clang-cl config file"
+         out=$(clean_env "$u/bin/clang-cl$HOST_EXE" --target="$TARGET" -v 2>&1) ||
+             die "clang-cl -v failed: $out"
+         case $out in
+             *"$norm-clang-cl.cfg"*) ;;
+             *) die "clang-cl does not load $norm-clang-cl.cfg: $out" ;;
+         esac
+     fi
+
      log "verify: binutils names"
      out=$(clean_run "$u/bin/$TARGET-windres$HOST_EXE" -### t.rc t-rc.o) ||
          die "$TARGET-windres -### failed"
@@ -4573,7 +4583,7 @@ stage_links() {
 # disagree with the program at run time.
 stage_config() {
     log "stage3: clang config file for $TARGET"
-    local d=$PREFIX/bin cfg
+    local d=$PREFIX/bin cfg norm driver
     test -x "$d/clang$HOST_EXE" || die "no clang in $d; run stage3 first"
     if ! target_if 'defined(__SSE__)' clang; then
         log "config: $TARGET has no MXCSR; its floating point stays IEEE"
@@ -4591,7 +4601,8 @@ stage_config() {
 
     printf '%s\n' -fdenormal-fp-math=preserve-sign -mdaz-ftz > "$d/math-defaults.cfg.new.$$"
     mv -f -- "$d/math-defaults.cfg.new.$$" "$d/math-defaults.cfg"
-    cfg=$d/$(normalize "$TARGET").cfg
+    norm=$(normalize "$TARGET")
+    cfg=$d/$norm.cfg
     # Prepended, so that options already in the file override it.
     if ! grep -qxF @math-defaults.cfg "$cfg" 2>/dev/null; then
         printf '%s\n' @math-defaults.cfg > "$cfg.new.$$"
@@ -4600,6 +4611,17 @@ stage_config() {
         fi
         mv -f -- "$cfg.new.$$" "$cfg"
     fi
+
+    # clang picks its config files before clang-cl and clang-dxc switch to
+    # their own triples, so both would otherwise load <triple>.cfg.
+    for driver in clang-cl clang-dxc; do
+        cfg=$d/$norm-$driver.cfg
+        test -e "$d/$driver$HOST_EXE" || continue
+        test -e "$cfg" && continue
+        printf '# Loaded instead of %s.cfg, whose options are for the MinGW target.\n' \
+            "$norm" > "$cfg.new.$$"
+        mv -f -- "$cfg.new.$$" "$cfg"
+    done
 }
 
 # A stage3 without a backend that an existing sysroot uses would leave that
