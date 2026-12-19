@@ -504,8 +504,8 @@ case "${OS-}" in
 esac
 
 # Unset only: an explicit --target= is an error, caught by the list parse.
-: "${TARGET=x86_64}"
-: "${LLVM_VERSION:=23.1.6}"
+: "${TARGET=x86_64,i686}"
+: "${LLVM_VERSION:=23.1.8}"
 : "${LLVM_COMMIT:=llvmorg-$LLVM_VERSION}"
 if test "$build_os" = windows; then
     : "${PREFIX:=d:/dev/llvm-VERSION}"
@@ -525,11 +525,11 @@ test -z "${LLVM_TARGETS+set}" ||
 # Same version as PYTHON_COMMIT: one build Python serves both.
 : "${CPYTHON_COMMIT:=v3.14.10}"
 : "${SWIG_COMMIT:=v4.5.1}"
-: "${LIBFFI_COMMIT:=v3.8.1}"
+: "${LIBFFI_COMMIT:=v3.8.3}"
 : "${ZLIB_COMMIT:=v1.4}"
-: "${XZ_COMMIT:=v5.8.4}"
+: "${XZ_COMMIT:=v5.8.5}"
 # The LTS branch, which CPython's docs recommend.
-: "${OPENSSL_COMMIT:=openssl-4.1.0}"
+: "${OPENSSL_COMMIT:=openssl-4.1.1}"
 : "${BZIP2_COMMIT:=bzip2-1.0.8}"
 : "${DEFAULT_MSVCRT:=ucrt}"
 : "${DEFAULT_WIN32_WINNT:=0x0A00}"
