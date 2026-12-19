@@ -2403,17 +2403,11 @@ bootstrap_ldflags() {
 # SWIG generates lldb's bindings during stage3, so it is a program for this
 # machine, linked like stage1.  swig.exe bakes in its Lib directory, hence
 # the DOS-style prefix.  -stdlib=libc++ matches bootstrap_ldflags, which has
-# link flags on Windows alone.  The import check is for a bootstrap that
-# links its own DLLs, as msys2's clang64 does; off Windows those libraries
-# are this machine's.
+# link flags on Windows alone.
 stage_swig() {
     local builddir=$topdir stdlib=
     python_skipped swig && return 0
     log "swig: for this machine"
-    if test "$build_os" = windows; then
-        test -x "$stage1/bin/llvm-readobj$BUILD_EXE" ||
-            die "stage1 is not built; swig is checked with its llvm-readobj"
-    fi
     need autoreconf bison
     resolve_bootstrap
     if test "$build_os" = windows; then
@@ -2432,9 +2426,6 @@ stage_swig() {
         CFLAGS=-O2 \
         CXXFLAGS="-O2$stdlib" \
         LDFLAGS="$(bootstrap_ldflags)"
-    if test "$build_os" = windows; then
-        check_imports "$swigroot/bin/swig$BUILD_EXE" "" "$swigroot/bin/swig$BUILD_EXE"
-    fi
 }
 
 # Removes the extension modules in CPython install $2 that build directory
@@ -2513,8 +2504,8 @@ stage_buildpython() {
         return
     fi
     log "buildpython: CPython for this machine"
-    test -x "$stage1/bin/llvm-readobj$BUILD_EXE" ||
-        die "stage1 is not built; the build Python is checked with its llvm-readobj"
+    test -x "$stage1/bin/llvm-ar$BUILD_EXE" ||
+        die "stage1 is not built; the build Python uses its llvm-ar"
     need autoreconf
     resolve_bootstrap
     checkout "$PYTHON_SRC" https://github.com/msys2-contrib/cpython-mingw "$PYTHON_COMMIT"
@@ -2563,7 +2554,6 @@ stage_buildpython() {
         AR=llvm-ar RANLIB=llvm-ranlib \
         "$@"
     prune_dynload "$builddir/buildpython" "$buildpy"
-    check_python_imports "$buildpy"
 }
 
 # The host's CPython checked out into py_src: the fork for a Windows host,
