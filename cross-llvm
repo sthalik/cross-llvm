@@ -312,10 +312,10 @@ stages="stage1 swig buildpython headers crt builtins libunwind libcxx winpthread
 # LLVM_SRC is --llvm-src. FLAGS take no argument and are set to 1.
 OPTS="TARGET HOST LLVM_VERSION LLVM_COMMIT PREFIX LLVM_PROJECTS
 MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT CPYTHON_COMMIT
-SWIG_COMMIT LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT OPENSSL_COMMIT
+SWIG_COMMIT LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT OPENSSL_COMMIT SQLITE_COMMIT ZSTD_COMMIT
 BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS BUILD_DIR
 LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC CPYTHON_SRC SWIG_SRC
-LIBFFI_SRC ZLIB_SRC XZ_SRC OPENSSL_SRC BZIP2_SRC"
+LIBFFI_SRC ZLIB_SRC XZ_SRC OPENSSL_SRC BZIP2_SRC SQLITE_SRC ZSTD_SRC"
 FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
 BOOLS="WITH_LIBXML2 WITH_PYTHON"
@@ -531,6 +531,11 @@ test -z "${LLVM_TARGETS+set}" ||
 # The LTS branch, which CPython's docs recommend.
 : "${OPENSSL_COMMIT:=openssl-4.1.1}"
 : "${BZIP2_COMMIT:=bzip2-1.0.8}"
+: "${SQLITE_COMMIT:=version-3.54.1}"
+: "${ZSTD_COMMIT:=v1.6.0}"
+# Tarballs, unlike git checkouts, ship configure.
+util_linux_tarball=https://www.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz
+util_linux_sha256=fbd62a100ab7bb8746ba0661255c3c48185b1e9021507c624da01fbc696330ec
 : "${DEFAULT_MSVCRT:=ucrt}"
 : "${DEFAULT_WIN32_WINNT:=0x0A00}"
 : "${LTO:=ON}"
@@ -562,6 +567,8 @@ case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 : "${XZ_SRC:=$basedir/xz}"
 : "${OPENSSL_SRC:=$basedir/openssl}"
 : "${BZIP2_SRC:=$basedir/bzip2}"
+: "${SQLITE_SRC:=$basedir/sqlite}"
+: "${ZSTD_SRC:=$basedir/zstd}"
 
 # A trailing literal VERSION becomes the version number, so an explicit
 # --prefix or --llvm-src still tracks --llvm-version. A trailing slash opts out.
@@ -1309,6 +1316,39 @@ checkout() {
      run git checkout -f --detach FETCH_HEAD)
 }
 
+sha256_of() {
+    sha256sum < "$1" | { read -r h _; printf '%s\n' "$h"; }
+}
+
+# Unpacks the tarball at URL $2, whose sha256 is $3, into directory $1, which it replaces whole.
+# tar reads stdin: GNU tar takes the colon in D:/... for a remote host.
+unpack_tarball() {
+    local dir=$1 url=$2 sum=$3 f t unz
+    test "$(cat -- "$dir/.sha256" 2>/dev/null)" != "$sum" || return 0
+    case $url in
+        *.gz) unz=gzip ;;
+        *.xz) unz=xz ;;
+        *) die "$url: not a .tar.gz or .tar.xz" ;;
+    esac
+    need curl tar sha256sum "$unz"
+    f=$topdir/downloads/${url##*/}
+    mkdir -p -- "$topdir/downloads"
+    if ! test -f "$f" || test "$(sha256_of "$f")" != "$sum"; then
+        run curl -fL --retry 3 -o "$f.part" "$url"
+        test "$(sha256_of "$f.part")" = "$sum" || die "$url: sha256 is not $sum"
+        mv -f -- "$f.part" "$f"
+    fi
+    t=$dir.part
+    rm -rf -- "$t" "$dir"
+    mkdir -p -- "$t"
+    "$unz" -dc < "$f" | (cd -- "$t" && tar -xf -) || die "cannot unpack $f"
+    set -- "$t"/*
+    test $# -eq 1 && test -d "$1" || die "$f holds more than one top-level entry"
+    mv -- "$1" "$dir"
+    rmdir -- "$t"
+    printf '%s\n' "$sum" > "$dir/.sha256"
+}
+
 # Apply the diff on stdin to the git tree $1.  The --sync checkout discards
 # it, so each stage re-applies its own on every run.  A diff already in place
 # is left alone and its files keep the mtimes ninja and make last saw.  The
@@ -1389,9 +1429,14 @@ autoconf_stage() {
         sh=${configure_with:-$SH} script=${configure_script:-configure}
 
     mkdir -p -- "$builddir"
-    rev=$(git -C "$src" rev-parse HEAD 2>/dev/null) || rev=no-git
+    # An unpacked tarball sits inside this script's own repo, whose HEAD says nothing about it.
+    rev=no-git
+    if test -e "$src/.git"; then
+        rev=$(git -C "$src" rev-parse HEAD 2>/dev/null) || rev=no-git
+    fi
     printf '%s\n' "$rev" "$@" ${record_extra:+"$record_extra"} > "$saved.new"
-    git -C "$src" diff --no-ext-diff HEAD -- . >> "$saved.new" 2>/dev/null || :
+    test "$rev" = no-git ||
+        git -C "$src" diff --no-ext-diff HEAD -- . >> "$saved.new" 2>/dev/null || :
     if test -d "$b" && ! cmp -s "$saved.new" "$saved"; then
         test -f "$saved" && read -r old < "$saved" || :
         if test -n "${KEEP:-}" && test "$old" = "$rev"; then
@@ -2555,7 +2600,7 @@ buildpython_system() {
 }
 
 # CPython's module dependencies for the host, static: ctypes, zlib, bz2,
-# lzma, and ssl and hashlib.
+# lzma, ssl and hashlib, sqlite3, zstd, and uuid on Linux.
 stage_pydeps() {
     python_skipped pydeps && return 0
     log "pydeps: CPython's module dependencies for $TARGET, static"
@@ -2566,6 +2611,11 @@ stage_pydeps() {
     pydeps_bzip2
     pydeps_xz
     pydeps_openssl
+    pydeps_sqlite
+    pydeps_zstd
+    if test "$host_os" = linux; then
+        pydeps_uuid
+    fi
 }
 
 # --disable-multi-os-directory keeps the archive in lib/ rather than
@@ -2600,6 +2650,98 @@ pydeps_zlib() {
         -DZLIB_BUILD_TESTING=OFF
     argv_end
     cmake_stage zlib "$ZLIB_SRC" "$@"
+}
+
+# autosetup-find-tclsh compiles jimsh0 with $CC_FOR_BUILD from the environment, not from configure's arguments.
+sqlite_amalgamation() (
+    builddir=$topdir make_targets=sqlite3.c install_targets=sqlite3.h
+    tools=
+    CC_FOR_BUILD=$bootstrap_cc
+    export CC_FOR_BUILD
+    # On Windows, quotes in jimsh0's exec arguments reach MSYS programs mangled. Stdin needs no quoting.
+    apply_patch "$SQLITE_SRC" sqlite-tclconfig-stdin <<'PATCH'
+diff --git a/autosetup/proj.tcl b/autosetup/proj.tcl
+--- a/autosetup/proj.tcl
++++ b/autosetup/proj.tcl
+@@ -1629,7 +1629,7 @@ proc proj-tclConfig-sh-to-autosetup {tclConfigSh} {
+   lappend shBody "exit"
+   set shBody [join $shBody "\n"]
+   #puts "shBody=$shBody\n"; exit
+-  eval [exec echo $shBody | sh]
++  eval [exec sh << $shBody]
+ }
+
+ #
+PATCH
+    if test "$build_os" = windows; then
+        # autosetup requires ld and ar, which MSYS lacks without binutils.
+        tools="LD=$stage1/bin/ld.lld$BUILD_EXE AR=$stage1/bin/llvm-ar$BUILD_EXE"
+    fi
+    autoconf_stage sqlite-amalgamation "$SQLITE_SRC" "$topdir/sqlite-amalgamation/sqlite3.c" \
+        $(build_host_args) \
+        --disable-tcl \
+        --disable-readline \
+        CC="$bootstrap_cc" \
+        $tools
+)
+
+# sqlite3.c is generated by this machine's compiler and built for the host with CPython's
+# defines from PCbuild/sqlite3.vcxproj.
+pydeps_sqlite() {
+    local b=$builddir/sqlite c=$topdir/sqlite-amalgamation
+    checkout "$SQLITE_SRC" https://github.com/sqlite/sqlite "$SQLITE_COMMIT"
+    resolve_bootstrap
+    sqlite_amalgamation
+    set -- clang --target="$TARGET" -O2 ${pic:+-fPIC} -mno-incremental-linker-compatible \
+        -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE \
+        -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_OMIT_AUTOINIT \
+        -c "$c/sqlite3.c" -o "$b/sqlite3.o"
+    mkdir -p -- "$b" "$pydeps/lib" "$pydeps/include"
+    if test "$*" != "$(cat -- "$b/.args" 2>/dev/null)" || test "$c/sqlite3.c" -nt "$b/sqlite3.o"; then
+        rm -f -- "$b/.args" "$b/libsqlite3.a"
+        run "$@"
+        run llvm-ar rcs "$b/libsqlite3.a" "$b/sqlite3.o"
+        printf '%s\n' "$*" > "$b/.args"
+    fi
+    cmp -s -- "$b/libsqlite3.a" "$pydeps/lib/libsqlite3.a" ||
+        install_new 644 "$b/libsqlite3.a" "$pydeps/lib/libsqlite3.a"
+    cmp -s -- "$c/sqlite3.h" "$pydeps/include/sqlite3.h" ||
+        install_new 644 "$c/sqlite3.h" "$pydeps/include/sqlite3.h"
+}
+
+pydeps_zstd() {
+    checkout "$ZSTD_SRC" https://github.com/facebook/zstd "$ZSTD_COMMIT"
+    argv_begin
+    set -- $(preset_host_compiler) \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$pydeps" \
+        -DCMAKE_C_COMPILER_WORKS=TRUE \
+        -DZSTD_BUILD_PROGRAMS=OFF \
+        -DZSTD_BUILD_TESTS=OFF \
+        -DZSTD_BUILD_SHARED=OFF \
+        -DZSTD_BUILD_STATIC=ON
+    argv_end
+    cmake_stage zstd "$ZSTD_SRC/build/cmake" "$@"
+}
+
+# Linux alone: FreeBSD's libc has uuid_create(), and Windows has _uuid without a library.
+pydeps_uuid() {
+    local record_extra=$util_linux_sha256
+    unpack_tarball "$topdir/util-linux-src" "$util_linux_tarball" "$util_linux_sha256"
+    autoconf_stage util-linux "$topdir/util-linux-src" "$pydeps/lib/libuuid.a" \
+        $host_flag \
+        --prefix="$(winpath "$pydeps")" \
+        --disable-all-programs \
+        --enable-libuuid \
+        --enable-static --disable-shared \
+        ${pic:+--with-pic} \
+        --disable-nls \
+        --disable-bash-completion \
+        --without-systemd \
+        --without-python \
+        CFLAGS=-O2 \
+        CC="clang --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib NM=llvm-nm
 }
 
 # bzip2 1.0.8 has only a Makefile hardwired to gcc and a Unix install, so
@@ -2686,8 +2828,8 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs build= py_src \
-        mods='_ctypes zlib _bz2 _lzma'
+    local d ldflags record_extra msystem= z=zs build= py_src sqlite_libs= \
+        mods='_ctypes zlib _bz2 _lzma _sqlite3 _zstd'
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
     test -x "$stage1/bin/clang$BUILD_EXE" ||
@@ -2713,6 +2855,8 @@ stage_python() {
     if test "$host_os" != mingw; then
         ldflags='-s -Wl,-rpath,\$$ORIGIN/../lib'
         z=z
+        sqlite_libs='-lm -lpthread'
+        mods="$mods _uuid"
     fi
     if test -f "$pydeps/lib/libssl.a"; then
         ldflags="$ldflags $(sed -n 's/^Libs\.private: *//p' "$pydeps/lib/pkgconfig/libcrypto.pc" | tr -d '\r')"
@@ -2722,12 +2866,13 @@ stage_python() {
         log "python: no OpenSSL for $TARGET, so no ssl module"
         set -- py_cv_module__ssl=n/a py_cv_module__hashlib=n/a
     fi
-    # configure would link this machine's ncurses, gdbm, Tk, libuuid and
-    # libzstd into these.
+    # configure would link this machine's ncurses, gdbm and Tk into these.
     if test "$host_os" != mingw; then
         set -- "$@" py_cv_module__curses=n/a py_cv_module__curses_panel=n/a \
-            py_cv_module__dbm=n/a py_cv_module__gdbm=n/a \
-            py_cv_module__tkinter=n/a py_cv_module__uuid=n/a py_cv_module__zstd=n/a
+            py_cv_module__dbm=n/a py_cv_module__gdbm=n/a py_cv_module__tkinter=n/a
+    fi
+    if test "$host_os" = linux; then
+        set -- "$@" LIBUUID_CFLAGS="-I$d/include" LIBUUID_LIBS="-L$d/lib -luuid"
     fi
     record_extra=$(cat -- "$pydeps"/lib/*.a | cksum)
     mkdir -p -- "$pyroot" "$PREFIX/bin"
@@ -2762,7 +2907,8 @@ stage_python() {
         ZLIB_CFLAGS="-I$d/include" ZLIB_LIBS="-L$d/lib -l$z" \
         BZIP2_CFLAGS="-I$d/include" BZIP2_LIBS="-L$d/lib -lbz2" \
         LIBLZMA_CFLAGS="-I$d/include -DLZMA_API_STATIC" LIBLZMA_LIBS="-L$d/lib -llzma" \
-        py_cv_module__sqlite3=n/a \
+        LIBSQLITE3_CFLAGS="-I$d/include" LIBSQLITE3_LIBS="-L$d/lib -lsqlite3${sqlite_libs:+ $sqlite_libs}" \
+        LIBZSTD_CFLAGS="-I$d/include" LIBZSTD_LIBS="-L$d/lib -lzstd" \
         LDFLAGS="$ldflags" \
         CFLAGS="-DOPENSSL_NO_SSL3 -DOPENSSL_NO_SSL3_METHOD \
                 -DOPENSSL_NO_TLS1 -DOPENSSL_NO_TLS1_METHOD \
