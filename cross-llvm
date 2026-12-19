@@ -628,6 +628,13 @@ case $basedir in
         fi
         ;;
 esac
+# OpenSSL's Configure rejects a native Windows perl when make is MSYS make.
+# A native bison on PATH may lack its data files.
+PERL=perl BISON=bison
+if test "$build_os" = windows; then
+    PERL=$(cygpath -m -- /usr/bin/perl.exe)
+    BISON=$(cygpath -m -- /usr/bin/bison.exe)
+fi
 
 need cmake ninja git sed awk od "$SH" "$MAKE"
 
@@ -2408,7 +2415,7 @@ stage_swig() {
     local builddir=$topdir stdlib=
     python_skipped swig && return 0
     log "swig: for this machine"
-    need autoreconf bison
+    need autoreconf "$BISON"
     resolve_bootstrap
     if test "$build_os" = windows; then
         stdlib=${bootstrap_clang:+ -stdlib=libc++}
@@ -2421,6 +2428,7 @@ stage_swig() {
         --without-pcre \
         --without-alllang \
         --disable-ccache \
+        BISON="$BISON" \
         CC="$bootstrap_cc" \
         CXX="$bootstrap_cxx" \
         CFLAGS=-O2 \
@@ -2784,9 +2792,9 @@ pydeps_xz() {
 # and linux-x86_64 install into lib64 otherwise.  Configure takes -fPIC as
 # a compiler flag.
 pydeps_openssl() {
-    local t configure_with=perl configure_script=Configure \
+    local t configure_with="$PERL" configure_script=Configure \
         make_targets=build_libs install_targets=install_dev
-    need perl
+    need "$PERL"
     checkout "$OPENSSL_SRC" https://github.com/openssl/openssl "$OPENSSL_COMMIT"
     case $host_os:${TARGET%%-*} in
         mingw:x86_64) t=mingw64 ;;
