@@ -341,8 +341,8 @@ optname() {
 varname() { printf '%s' "${1#--}" | tr 'a-z-' 'A-Z_'; }
 
 # Short options only where the surrounding tools agree on a letter: -j/-h from
-# make and ninja, -k reused for KEEP, -t for --target. --prefix stays long-only.
-SHORTS="j:JOBS k:KEEP t:TARGET"
+# make and ninja, -k reused for KEEP, -S for --sync, -t for --target. --prefix stays long-only.
+SHORTS="j:JOBS k:KEEP S:SYNC t:TARGET"
 
 shortvar() {
     local kv
