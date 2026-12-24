@@ -2976,7 +2976,7 @@ pydeps_xz() {
 # and linux-x86_64 install into lib64 otherwise.  Configure takes -fPIC as
 # a compiler flag.
 pydeps_openssl() {
-    local t configure_with="$PERL" configure_script=Configure \
+    local t ssldir= configure_with="$PERL" configure_script=Configure \
         make_targets=build_libs install_targets=install_dev
     need "$PERL"
     checkout "$OPENSSL_SRC" https://github.com/openssl/openssl "$OPENSSL_COMMIT"
@@ -2995,9 +2995,12 @@ pydeps_openssl() {
         log "pydeps: OpenSSL at $OPENSSL_COMMIT has no target for $TARGET"
         return 0
     fi
+    # Where ssl finds the system's CA certificates.  On Windows it reads the certificate store.
+    test "$host_os" = mingw || ssldir=--openssldir=/etc/ssl
     autoconf_stage openssl "$OPENSSL_SRC" "$pydeps/lib/libcrypto.a" \
         "$t" \
         --prefix="$(winpath "$pydeps")" \
+        $ssldir \
         --libdir=lib \
         no-shared no-docs no-tests \
         CC="clang --target=$TARGET" \
