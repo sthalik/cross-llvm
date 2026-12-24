@@ -1679,7 +1679,7 @@ stage_crt() {
         $t_crt \
         --with-default-msvcrt="$DEFAULT_MSVCRT" \
         --enable-silent-rules \
-        CFLAGS="-g -O3" \
+        CFLAGS="-g -O3 -ffunction-sections -fdata-sections" \
         CC="clang --target=$TARGET" \
         AR=llvm-ar RANLIB=llvm-ranlib DLLTOOL=llvm-dlltool RC="$rc"
 
