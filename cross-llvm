@@ -1389,6 +1389,21 @@ apply_patch() {
     mv -f -- "$p.new" "$p"
 }
 
+# Prints __VERSION__ of the C compiler among cmake's arguments, for clang with
+# its git revision.  Prints nothing for MSVC, which has no such macro.
+cmake_compiler_version() {
+    local a
+    for a do
+        case $a in
+            -DCMAKE_C_COMPILER=*)
+                a=${a#*=}
+                test -z "$(msvc_arch "$a")" || return 0
+                printf '__VERSION__\n' | "$a" -E -P -x c - || die "$a cannot preprocess"
+                return 0 ;;
+        esac
+    done
+}
+
 # configure, build, install.  No done-stamp: ninja is the incremental check,
 # and a stamp is what let build.sh skip a stage whose flags had changed.  What
 # is recorded instead is the argument vector, because dropping a -D leaves its
@@ -1399,10 +1414,17 @@ apply_patch() {
 cmake_stage() {
     local name=$1 src=$2
     shift 2
-    local b=$builddir/$name saved=$builddir/.args-$name fresh=
+    local b=$builddir/$name saved=$builddir/.args-$name fresh= \
+        cc_saved=$builddir/.compiler-$name
 
     mkdir -p -- "$builddir"
     printf '%s\n' "$@" > "$saved.new"
+    cmake_compiler_version "$@" > "$cc_saved.new"
+    # KEEP does not cover this: clang rejects a PCH that another version of it built.
+    if test -f "$b/CMakeCache.txt" && test -f "$cc_saved" && ! cmp -s "$cc_saved.new" "$cc_saved"; then
+        log "$name: the compiler's version changed, removing $b"
+        rm -rf -- "$b"
+    fi
     if test -f "$b/CMakeCache.txt" && ! cmp -s "$saved.new" "$saved"; then
         if test -n "${KEEP:-}"; then
             log "$name: cmake arguments changed, reconfiguring in place (KEEP is set)"
@@ -1415,6 +1437,7 @@ cmake_stage() {
 
     run cmake $fresh -GNinja -S "$src" -B "$b" "$@"
     mv -f -- "$saved.new" "$saved"
+    mv -f -- "$cc_saved.new" "$cc_saved"
     run cmake --build "$b" -j "$JOBS"
     run cmake --install "$b"
 }
