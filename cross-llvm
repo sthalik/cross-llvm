@@ -3091,7 +3091,8 @@ stage_stage3() {
     local cflags= ldflags= host native= ncc ncxx f lib zlib=
     # This compiles the Linux file in place, because a --sync checkout keeps untracked files, and a file the diff
     # created would stop it from applying again.
-    apply_patch "$LLVM_SRC" lldb-python-loader-posix <<'PATCH'
+    if test "$llvm_major" -lt 24; then
+        apply_patch "$LLVM_SRC" lldb-python-loader-posix <<'PATCH'
 [lldb] Build the Python runtime loader on FreeBSD
 
 LLDB 23 defines ForEachPythonRuntimeCandidate() for Linux, macOS and
@@ -3117,6 +3118,7 @@ diff --git a/lldb/source/Host/CMakeLists.txt b/lldb/source/Host/CMakeLists.txt
    elseif (CMAKE_SYSTEM_NAME MATCHES "NetBSD")
      add_host_subdirectory(netbsd
 PATCH
+    fi
     if test "$llvm_major" -ge 24; then
         apply_patch "$LLVM_SRC" lldb-mcp-program-output <<'PATCH'
 [lldb-mcp] Return the debugged program's output with each command
