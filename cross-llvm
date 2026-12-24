@@ -520,18 +520,18 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${LCOV_COMMIT:=v2.6}"
 # msys2's fork carries the MinGW port; its mingw-v3.14.9 branch was created
 # without the port's commits.
-: "${PYTHON_COMMIT:=mingw-v3.14.10}"
+: "${PYTHON_COMMIT:=mingw-v3.14.11}"
 # Upstream, for a host other than Windows, where the fork does not build.
 # Same version as PYTHON_COMMIT: one build Python serves both.
-: "${CPYTHON_COMMIT:=v3.14.10}"
+: "${CPYTHON_COMMIT:=v3.14.11}"
 : "${SWIG_COMMIT:=v4.5.1}"
 : "${LIBFFI_COMMIT:=v3.8.3}"
 : "${ZLIB_COMMIT:=v1.4}"
 : "${XZ_COMMIT:=v5.8.5}"
-# The LTS branch, which CPython's docs recommend.
+# Supported until November 2027. 3.5 is the LTS branch.
 : "${OPENSSL_COMMIT:=openssl-4.1.1}"
 : "${BZIP2_COMMIT:=bzip2-1.0.8}"
-: "${SQLITE_COMMIT:=version-3.54.1}"
+: "${SQLITE_COMMIT:=version-3.55.0}"
 : "${ZSTD_COMMIT:=v1.6.0}"
 # Tarballs, unlike git checkouts, ship configure.
 util_linux_tarball=https://www.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz
