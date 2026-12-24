@@ -25,7 +25,7 @@
 # stage_libunwind give.  A Linux or FreeBSD host gets two libc++: stage1's own
 # is native, and stage3 links a --lto copy.  compiler-rt forces -fno-lto on
 # itself (AddCompilerRT.cmake:179-185).  stage3 is native because each of its
-# 149 executables statically links all of LLVM.  Under -flto every one of them
+# executables statically links all of LLVM.  Under -flto every one of them
 # re-optimises it from bitcode, which exhausted 187 GB at 32 concurrent links.
 #
 # lldb gets Python when lldb is in --llvm-projects and --with-python is on.
@@ -514,7 +514,7 @@ else
 fi
 test -z "${LLVM_TARGETS+set}" ||
     die "LLVM_TARGETS is gone: stage3's backends follow --target, and stage1 builds every table backend"
-: "${LLVM_PROJECTS:=clang;lld;lldb;polly}"
+: "${LLVM_PROJECTS:=clang;clang-tools-extra;lld;lldb;polly}"
 : "${MINGW_COMMIT:=master}"
 : "${LIBXML2_COMMIT:=master}"
 : "${LCOV_COMMIT:=v2.6}"
@@ -547,7 +547,7 @@ case $build_os in
     windows) : "${JOBS:=${NUMBER_OF_PROCESSORS:-4}}" ;;
     *) : "${JOBS:=$(nproc 2>/dev/null || echo 4)}" ;;
 esac
-# One lld can outweigh a whole compile: each of stage3's 149 tools statically
+# One lld can outweigh a whole compile: each of stage3's tools statically
 # links all of LLVM.  This only sets a ninja JOB_POOL_LINK, so it changes no
 # compile flag and an in-place reconfigure picks it up.
 : "${LINK_JOBS:=$((JOBS / 4))}"
