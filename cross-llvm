@@ -31,8 +31,9 @@
 # lldb gets Python when lldb is in --llvm-projects and --with-python is on.
 # swig and buildpython are programs for this machine that stage3's build
 # runs.  Off Windows buildpython is a link to the system's.  pydeps builds
-# CPython's module dependencies as static archives, and python installs
-# CPython with a shared libpython into $PREFIX/python.
+# CPython's module dependencies as static archives, and for a Windows host
+# Tcl/Tk and ncurses as DLLs.  python installs CPython with a shared
+# libpython into $PREFIX/python.
 #
 # stage1, swig, buildpython and the patches live in --build-dir, shared by
 # every prefix and target; everything else goes under
@@ -315,7 +316,8 @@ MINGW_COMMIT LIBXML2_COMMIT LCOV_COMMIT PYTHON_COMMIT CPYTHON_COMMIT
 SWIG_COMMIT LIBFFI_COMMIT ZLIB_COMMIT XZ_COMMIT OPENSSL_COMMIT SQLITE_COMMIT ZSTD_COMMIT
 BZIP2_COMMIT DEFAULT_MSVCRT DEFAULT_WIN32_WINNT LTO JOBS LINK_JOBS BUILD_DIR
 LLVM_SRC MINGW_SRC LIBXML2_SRC LCOV_SRC PYTHON_SRC CPYTHON_SRC SWIG_SRC
-LIBFFI_SRC ZLIB_SRC XZ_SRC OPENSSL_SRC BZIP2_SRC SQLITE_SRC ZSTD_SRC"
+LIBFFI_SRC ZLIB_SRC XZ_SRC OPENSSL_SRC BZIP2_SRC SQLITE_SRC ZSTD_SRC
+TCL_COMMIT TK_COMMIT TCL_SRC TK_SRC"
 FLAGS="SYNC KEEP HELP_TARGETS"
 # WITH_x takes the autoconf pair --with-x / --without-x, setting 1 or 0.
 BOOLS="WITH_LIBXML2 WITH_PYTHON"
@@ -533,9 +535,14 @@ test -z "${LLVM_TARGETS+set}" ||
 : "${BZIP2_COMMIT:=bzip2-1.0.8}"
 : "${SQLITE_COMMIT:=version-3.55.0}"
 : "${ZSTD_COMMIT:=v1.6.0}"
+# CPython 3.14's Windows installer ships 9.0.
+: "${TCL_COMMIT:=core-9-0-5}"
+: "${TK_COMMIT:=core-9-0-5}"
 # Tarballs, unlike git checkouts, ship configure.
 util_linux_tarball=https://www.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz
 util_linux_sha256=fbd62a100ab7bb8746ba0661255c3c48185b1e9021507c624da01fbc696330ec
+ncurses_tarball=https://invisible-mirror.net/archives/ncurses/ncurses-6.6.tar.gz
+ncurses_sha256=355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
 : "${DEFAULT_MSVCRT:=ucrt}"
 : "${DEFAULT_WIN32_WINNT:=0x0A00}"
 : "${LTO:=ON}"
@@ -569,6 +576,8 @@ case $LINK_JOBS in ''|0|*[!0-9]*) LINK_JOBS=1 ;; esac
 : "${BZIP2_SRC:=$basedir/bzip2}"
 : "${SQLITE_SRC:=$basedir/sqlite}"
 : "${ZSTD_SRC:=$basedir/zstd}"
+: "${TCL_SRC:=$basedir/tcl}"
+: "${TK_SRC:=$basedir/tk}"
 
 # A trailing literal VERSION becomes the version number, so an explicit
 # --prefix or --llvm-src still tracks --llvm-version. A trailing slash opts out.
@@ -1428,7 +1437,8 @@ cmake_stage() {
 # A caller's locals change the steps, for OpenSSL's perl Configure:
 # configure_with replaces $SH, configure_script configure, make_targets the
 # default goal and install_targets install.  record_extra joins the record,
-# for inputs configure never sees change.
+# for inputs configure never sees change.  before_make names a function
+# to run in the build directory between configure and make.
 autoconf_stage() {
     local name=$1 src=$2 witness=$3
     shift 3
@@ -1474,6 +1484,7 @@ autoconf_stage() {
     # make resumes in place.
     mv -f -- "$saved.new" "$saved"
     (cd -- "$b"
+     ${before_make:-:}
      run "$MAKE" -j"$JOBS" ${make_targets:-}
      run "$MAKE" ${install_targets:-install})
     touch -- "$b/.done"
@@ -2457,12 +2468,36 @@ prune_dynload() {
     done
 }
 
+# Copies the curses and tkinter DLLs into $1 beside their modules, where Windows
+# finds them whichever program loads the module.
+copy_dynload_dlls() {
+    local f
+    test -d "$1" || die "$1 is missing"
+    for f in "$1"/*.dll; do
+        test -e "$pydeps/bin/${f##*/}" || rm -f -- "$f"
+    done
+    for f in "$pydeps"/bin/libncursesw*.dll "$pydeps"/bin/libpanelw*.dll "$pydeps"/bin/tcl*.dll; do
+        cmp -s -- "$f" "$1/${f##*/}" || install_new 755 "$f" "$1/${f##*/}"
+    done
+}
+
+# CPython's make imports each module from the directory pybuilddir.txt names,
+# and drops the ones that fail.
+copy_build_dlls() {
+    local d
+    run "$MAKE" pybuilddir.txt
+    d=$(tr -d '\r' < pybuilddir.txt)
+    mkdir -p -- "$d"
+    copy_dynload_dlls "$d"
+}
+
 # Dies unless every program, DLL and extension module of the CPython
 # install $1 imports only system DLLs and the install's own.
 check_python_imports() {
     local root=$1 f own=
     set --
     for f in "$root"/bin/*.exe "$root"/bin/*.dll \
+             "$root"/lib/python3.*/lib-dynload/*.dll \
              "$root"/lib/python3.*/lib-dynload/*.pyd; do
         test -f "$f" || continue
         set -- "$@" "$f"
@@ -2606,7 +2641,8 @@ buildpython_system() {
 }
 
 # CPython's module dependencies for the host, static: ctypes, zlib, bz2,
-# lzma, ssl and hashlib, sqlite3, zstd, and uuid on Linux.
+# lzma, ssl and hashlib, sqlite3, zstd, and uuid on Linux.  On Windows
+# alone, DLLs for curses and tkinter.
 stage_pydeps() {
     python_skipped pydeps && return 0
     log "pydeps: CPython's module dependencies for $TARGET, static"
@@ -2621,6 +2657,9 @@ stage_pydeps() {
     pydeps_zstd
     if test "$host_os" = linux; then
         pydeps_uuid
+    elif test "$host_os" = mingw; then
+        pydeps_ncurses
+        pydeps_tcltk
     fi
 }
 
@@ -2750,6 +2789,104 @@ pydeps_uuid() {
         AR=llvm-ar RANLIB=llvm-ranlib NM=llvm-nm
 }
 
+# DLLs, because _curses and _curses_panel have to share ncurses's state.
+# The fallback terminals are compiled in, so no terminfo database is needed.
+pydeps_ncurses() {
+    local record_extra=$ncurses_sha256
+    need tic infocmp
+    resolve_bootstrap
+    unpack_tarball "$topdir/ncurses-src" "$ncurses_tarball" "$ncurses_sha256"
+    # cf_cv_mbstate_t makes curses.h include wchar.h before ncurses defines wcrtomb as a macro.
+    # cf_cv_func_nanosleep avoids winpthreads.
+    autoconf_stage ncurses "$topdir/ncurses-src" "$pydeps/lib/libpanelw.dll.a" \
+        ${build_arch:+--build=$build_arch-w64-mingw32} \
+        $host_flag \
+        --prefix="$(winpath "$pydeps")" \
+        --with-build-cc="$bootstrap_cc" \
+        --with-shared --without-normal --without-debug \
+        --without-ada --without-cxx --without-cxx-binding \
+        --without-progs --without-tests --without-manpages \
+        --without-pthread \
+        --enable-widec \
+        --enable-ext-colors \
+        --enable-ext-mouse \
+        --enable-interop \
+        --enable-sp-funcs \
+        --enable-term-driver \
+        --disable-home-terminfo \
+        --disable-database \
+        --with-fallbacks=ms-terminal,xterm-256color,xterm,vt100 \
+        cf_cv_func_nanosleep=no \
+        cf_cv_mbstate_t=yes \
+        CFLAGS="-O2 -D__USE_MINGW_ACCESS" \
+        CC="clang --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib NM=llvm-nm
+}
+
+# Left alone, Tcl's build installs prebuilt zlib and libtommath DLLs from its tree.
+# Each DLL built here holds its script library in an appended zip.
+pydeps_tcltk() {
+    local b=$builddir/tcltk d l s v rev tcl tk bits= f \
+        configure_script=win/configure record_extra make_targets install_targets
+    checkout "$TCL_SRC" https://github.com/tcltk/tcl "$TCL_COMMIT"
+    checkout "$TK_SRC" https://github.com/tcltk/tk "$TK_COMMIT"
+    v=$(sed -n 's/^#.*define[[:space:]]*TCL_VERSION[[:space:]]*"9\.\([0-9]*\)".*/9\1/p' "$TCL_SRC/generic/tcl.h")
+    test -n "$v" || die "$TCL_SRC is not Tcl 9"
+    tcl=tcl$v tk=tcl9tk$v
+    case $TARGET in
+        x86_64-*) bits=--enable-64bit ;;
+        aarch64-*) bits=--enable-64bit=aarch64 ;;
+    esac
+    d=$(winpath "$pydeps") l=$(winpath "$b") s=$(winpath "$TCL_SRC")
+    rev=$(git -C "$TCL_SRC" rev-parse HEAD)
+    mkdir -p -- "$b" "$pydeps/bin"
+    set -- clang --target="$TARGET" -O2 -DTCL_WITH_EXTERNAL_TOMMATH -I"$s/libtommath" -c
+    if test "$rev $*" != "$(cat -- "$b/.args" 2>/dev/null)"; then
+        rm -f -- "$b/.args" "$b"/*.o "$b/libtommath.a"
+        (cd -- "$b"
+         run "$@" "$s"/libtommath/*.c
+         run llvm-ar rcs libtommath.a ./*.o)
+        printf '%s\n' "$rev $*" > "$b/.args"
+    fi
+    install_new 644 "$b/libtommath.a" "$pydeps/lib/libtommath.a"
+    # Tcl links -lz, and zlib names its static library zs on Windows.
+    install_new 644 "$pydeps/lib/libzs.a" "$b/libz.a"
+
+    # The DLLs alone: nothing here runs tclsh or wish.
+    record_extra=$ZLIB_COMMIT make_targets="$tcl.dll libtclstub.a" install_targets=$tcl.dll
+    autoconf_stage tcl "$TCL_SRC" "$builddir/tcl/$tcl.dll" \
+        $host_flag \
+        --prefix="$d" \
+        $bits \
+        --with-system-zlib \
+        --with-system-libtommath \
+        CFLAGS=-O2 \
+        CPPFLAGS="-I$s/libtommath -I$d/include" \
+        LDFLAGS="-L$l" \
+        CC="clang --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib RC="$rc"
+    record_extra=$rev make_targets=$tk.dll install_targets=$tk.dll
+    autoconf_stage tk "$TK_SRC" "$builddir/tk/$tk.dll" \
+        $host_flag \
+        --prefix="$d" \
+        $bits \
+        --with-tcl="$(winpath "$builddir/tcl")" \
+        CFLAGS=-O2 \
+        CC="clang --target=$TARGET" \
+        AR=llvm-ar RANLIB=llvm-ranlib RC="$rc"
+
+    for f in "$pydeps"/bin/tcl*.dll; do
+        case ${f##*/} in
+            "$tcl.dll"|"$tk.dll") ;;
+            *) rm -f -- "$f" ;;
+        esac
+    done
+    install_new 755 "$builddir/tcl/$tcl.dll" "$pydeps/bin/$tcl.dll"
+    install_new 755 "$builddir/tk/$tk.dll" "$pydeps/bin/$tk.dll"
+    install_new 644 "$builddir/tcl/lib$tcl.dll.a" "$pydeps/lib/libtcl.dll.a"
+    install_new 644 "$builddir/tk/lib$tk.dll.a" "$pydeps/lib/libtk.dll.a"
+}
+
 # bzip2 1.0.8 has only a Makefile hardwired to gcc and a Unix install, so
 # its seven library sources are compiled here, on every run.  clang 23 puts
 # the time in a COFF object's header unless told not to, and stage_python's
@@ -2834,7 +2971,7 @@ pydeps_openssl() {
 # fallback probes cannot add -DLZMA_API_STATIC.  The archives' checksum goes
 # in the argument record, since configure never sees them change.
 stage_python() {
-    local d ldflags record_extra msystem= z=zs build= py_src sqlite_libs= \
+    local d ldflags record_extra before_make= msystem= z=zs build= py_src sqlite_libs= tcl tk \
         mods='_ctypes zlib _bz2 _lzma _sqlite3 _zstd'
     python_skipped python && return 0
     log "python: CPython for $TARGET into $pyroot"
@@ -2876,6 +3013,16 @@ stage_python() {
     if test "$host_os" != mingw; then
         set -- "$@" py_cv_module__curses=n/a py_cv_module__curses_panel=n/a \
             py_cv_module__dbm=n/a py_cv_module__gdbm=n/a py_cv_module__tkinter=n/a
+    else
+        mods="$mods _curses _curses_panel _tkinter"
+        before_make=copy_build_dlls
+        tcl=$(winpath "$TCL_SRC") tk=$(winpath "$TK_SRC")
+        # Tcl's DLL does not export libtommath, so _tkinter links its own copy.
+        set -- "$@" \
+            CURSES_CFLAGS="-I$d/include/ncursesw -I$d/include" CURSES_LIBS="-L$d/lib -lncursesw" \
+            PANEL_CFLAGS="-I$d/include/ncursesw -I$d/include" PANEL_LIBS="-L$d/lib -lpanelw" \
+            TCLTK_CFLAGS="-DTCL_WITH_EXTERNAL_TOMMATH -I$tcl/generic -I$tcl/libtommath -I$tk/generic -I$tk/xlib" \
+            TCLTK_LIBS="-L$d/lib -ltk -ltcl -ltommath"
     fi
     if test "$host_os" = linux; then
         set -- "$@" LIBUUID_CFLAGS="-I$d/include" LIBUUID_LIBS="-L$d/lib -luuid"
@@ -2933,10 +3080,14 @@ stage_python() {
         bin_link "$py_soname" "../python/lib/$py_soname" "$PREFIX/lib"
         return 0
     fi
+    for d in "$pyroot"/lib/python3.*/lib-dynload; do
+        copy_dynload_dlls "$d"
+    done
     check_python_imports "$pyroot"
 
     # liblldb loads libpython by name, and Windows looks beside lldb.exe.
     python_values
+    bin_link "python$py_xy$HOST_EXE" "../python/bin/python$py_xy$HOST_EXE"
     bin_link "libpython$py_xy.dll" "../python/bin/libpython$py_xy.dll"
     if test -f "$pyroot/bin/libpython3.dll"; then
         bin_link libpython3.dll ../python/bin/libpython3.dll
@@ -3644,7 +3795,7 @@ SYSTEM_DLLS="kernel32.dll ntdll.dll advapi32.dll user32.dll ole32.dll
 oleaut32.dll shell32.dll version.dll ws2_32.dll dbghelp.dll psapi.dll
 iphlpapi.dll crypt32.dll secur32.dll bcrypt.dll rpcrt4.dll gdi32.dll
 comdlg32.dll winmm.dll imm32.dll setupapi.dll msvcrt.dll winhttp.dll
-propsys.dll"
+propsys.dll netapi32.dll userenv.dll comctl32.dll winspool.drv"
 
 # Inspection goes through stage1's tools, which run here even when the
 # prefix's do not.  Each helper dies itself; 'f || die' would turn set -e off
@@ -3787,6 +3938,7 @@ scan_prefix_pe() {
     set --
     for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll \
              "$pyroot"/bin/*.exe "$pyroot"/bin/*.dll \
+             "$pyroot"/lib/python3.*/lib-dynload/*.dll \
              "$pyroot"/lib/python3.*/lib-dynload/*.pyd \
              "$pyroot"/lib/python3.*/site-packages/lldb/native/*.pyd; do
         test -f "$f" || continue
@@ -3798,6 +3950,7 @@ scan_prefix_pe() {
     set --
     for f in "$PREFIX"/bin/*.exe "$PREFIX"/bin/*.dll \
              "$pyroot"/bin/*.exe "$pyroot"/bin/*.dll \
+             "$pyroot"/lib/python3.*/lib-dynload/*.dll \
              "$pyroot"/lib/python3.*/lib-dynload/*.pyd \
              "$pyroot"/lib/python3.*/site-packages/lldb/native/*.pyd; do
         if test -f "$f" && test ! -L "$f"; then
@@ -4337,6 +4490,9 @@ verify_python() {
     python_values
     if test -f "$pyroot/lib/python$py_xy/lib-dynload/_ssl$py_ext_suffix"; then
         mods=$mods,ssl,hashlib
+    fi
+    if test "$host_os" = mingw; then
+        mods=$mods,curses.panel,tkinter
     fi
     want="(${py_xy%%.*}, ${py_xy#*.}) True"
     out=$(clean_run "$u/bin/lldb$HOST_EXE" -b -o \
