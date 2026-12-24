@@ -1829,12 +1829,20 @@ stage_libcxx() {
     cflags="-D__USE_MINGW_ANSI_STDIO=1 -fmerge-all-constants -fdenormal-fp-math=dynamic -fno-math-errno"
     cxxflags=$cflags
 
-    # A POSIX thread starts with its creator's floating-point environment, a
-    # Windows thread at the default MXCSR and x87 control word (0x027f).
-    # Without the copy, FTZ and DAZ from crtfastmath.o would reach the main
-    # thread only, code compiled with -fdenormal-fp-math=preserve-sign would
-    # be wrong everywhere else, and long double would run at 53-bit precision.
     apply_patch "$LLVM_SRC" libcxx-thread-fp-control <<'PATCH'
+[libc++] Give Windows threads their creator's floating-point settings
+
+Windows starts every thread with the default MXCSR and x87 control word
+(0x027f), while a POSIX thread inherits its creator's. A program that
+turns on FTZ and DAZ at startup, as crtfastmath.o does, therefore gets
+them on the main thread only. Code compiled with
+-fdenormal-fp-math=preserve-sign expects them on every thread, and
+MinGW's 80-bit long double is rounded to 53 bits on all other threads.
+
+This saves both settings in __libcpp_thread_create() and loads them in
+the new thread before its function runs. Threads a program creates
+directly with the Windows API aren't covered.
+
 diff --git a/libcxx/src/support/win32/thread_win32.cpp b/libcxx/src/support/win32/thread_win32.cpp
 --- a/libcxx/src/support/win32/thread_win32.cpp
 +++ b/libcxx/src/support/win32/thread_win32.cpp
@@ -3081,12 +3089,18 @@ stage_stage3() {
     log "stage3: final toolchain for $TARGET, default target $default_target"
     resolve_resource_dirs
     local cflags= ldflags= host native= ncc ncxx f lib zlib=
-    # LLDB 23 defines ForEachPythonRuntimeCandidate for Linux, Darwin and
-    # Windows only; on FreeBSD lldb dies at its first script command with the
-    # symbol undefined.  Upstream's 6dc0e52d (#228598) moves the Linux file
-    # to posix/; this compiles it in place.  A --sync checkout keeps untracked
-    # files, and a file the diff created would stop it from applying again.
+    # This compiles the Linux file in place, because a --sync checkout keeps untracked files, and a file the diff
+    # created would stop it from applying again.
     apply_patch "$LLVM_SRC" lldb-python-loader-posix <<'PATCH'
+[lldb] Build the Python runtime loader on FreeBSD
+
+LLDB 23 defines ForEachPythonRuntimeCandidate() for Linux, macOS and
+Windows only. On FreeBSD the symbol stays undefined and lldb dies at its
+first script command.
+
+This compiles the Linux file on FreeBSD too. Upstream's fix is 6dc0e52d
+(#228598), which moves that file to posix/.
+
 diff --git a/lldb/source/Host/CMakeLists.txt b/lldb/source/Host/CMakeLists.txt
 --- a/lldb/source/Host/CMakeLists.txt
 +++ b/lldb/source/Host/CMakeLists.txt
@@ -3103,10 +3117,19 @@ diff --git a/lldb/source/Host/CMakeLists.txt b/lldb/source/Host/CMakeLists.txt
    elseif (CMAKE_SYSTEM_NAME MATCHES "NetBSD")
      add_host_subdirectory(netbsd
 PATCH
-    # Nothing in lldb-mcp 24 reads the debuggee's stdout and stderr, so this returns them with each
-    # MCP command result. Below 24, lldb-mcp forwards to an lldb.exe, which prints them itself.
     if test "$llvm_major" -ge 24; then
         apply_patch "$LLVM_SRC" lldb-mcp-program-output <<'PATCH'
+[lldb-mcp] Return the debugged program's output with each command
+
+In LLVM 24, lldb-mcp hosts the debugger itself, without the event thread
+that prints the program's stdout and stderr in lldb.exe. Nothing reads
+that output, so the MCP client never sees what the program printed, an
+assertion message or ASan report included.
+
+This adds the output to each command's result as a second text item
+that starts with "program output:". LLVM 23 doesn't need it: its
+lldb-mcp forwards commands to an lldb.exe, which prints the output.
+
 diff --git a/lldb/source/Plugins/Protocol/MCP/Tool.cpp b/lldb/source/Plugins/Protocol/MCP/Tool.cpp
 --- a/lldb/source/Plugins/Protocol/MCP/Tool.cpp
 +++ b/lldb/source/Plugins/Protocol/MCP/Tool.cpp
@@ -3167,10 +3190,22 @@ diff --git a/lldb/source/Plugins/Protocol/MCP/Tool.cpp b/lldb/source/Plugins/Pro
  std::optional<json::Value> CommandTool::GetSchema() const {
 PATCH
     fi
-    # lldb-server's detach on Windows suspends the thread DebugBreakProcess creates for it, and the target dies
-    # when lldb-server exits. LLVM 24 still has the bug, and the first diff doesn't apply to it.
     if test "$llvm_major" -lt 24; then
         apply_patch "$LLVM_SRC" lldb-server-detach <<'PATCH'
+[lldb][Windows] Keep the target alive when lldb-server detaches
+
+"process detach" prints success, but the target dies as soon as
+lldb-server exits. To detach, lldb-server calls DebugBreakProcess(),
+which creates a thread in the target. lldb-server suspends that thread,
+as it does with any thread created while the target is stopped, so the
+detach times out after 5 seconds and the timeout is reported as success.
+The target is still being debugged, and Windows kills it together with
+its debugger.
+
+This resumes all threads before detaching, stops suspending new threads
+during the detach, and reports the timeout as an error. Without the
+patch, setting LLDB_USE_LLDB_SERVER=0 avoids the bug.
+
 diff --git a/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp b/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
 --- a/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
 +++ b/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
@@ -3249,6 +3284,20 @@ diff --git a/lldb/source/Plugins/Process/Windows/Common/NativeProcessWindows.h b
 PATCH
     else
         apply_patch "$LLVM_SRC" lldb-server-detach <<'PATCH'
+[lldb][Windows] Keep the target alive when lldb-server detaches
+
+"process detach" prints success, but the target dies as soon as
+lldb-server exits. To detach, lldb-server calls DebugBreakProcess(),
+which creates a thread in the target. lldb-server suspends that thread,
+as it does with any thread created while the target is stopped, so the
+detach times out after 5 seconds and the timeout is reported as success.
+The target is still being debugged, and Windows kills it together with
+its debugger.
+
+This resumes all threads before detaching, stops suspending new threads
+during the detach, and reports the timeout as an error. Without the
+patch, setting LLDB_USE_LLDB_SERVER=0 avoids the bug.
+
 diff --git a/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp b/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
 --- a/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
 +++ b/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
@@ -3327,10 +3376,18 @@ diff --git a/lldb/source/Plugins/Process/Windows/Common/NativeProcessWindows.h b
    /// process exits.
 PATCH
     fi
-    # MinGW puts each function in .text$<symbol>, and lld's ICF merges only sections whose names are equal.
-    # This compares the names without the suffix the writer strips. LLVM 24 moved the comparison in ICF.cpp.
     if test "$llvm_major" -lt 24; then
         apply_patch "$LLVM_SRC" lld-icf-mingw-section-suffix <<'PATCH'
+[LLD][COFF] Let --icf=all merge identical functions on MinGW
+
+With -ffunction-sections, MinGW puts each function in a section named
+.text$<symbol>. ICF merges two sections only when their names are equal,
+so no two functions ever merged and --icf=all saved nothing on them. The
+same goes for read-only data in .rdata$<symbol>.
+
+This compares the names without the $<symbol> suffix, which the writer
+strips from the output anyway.
+
 diff --git a/lld/COFF/ICF.cpp b/lld/COFF/ICF.cpp
 --- a/lld/COFF/ICF.cpp
 +++ b/lld/COFF/ICF.cpp
@@ -3389,6 +3446,16 @@ diff --git a/lld/COFF/Writer.h b/lld/COFF/Writer.h
 PATCH
     else
         apply_patch "$LLVM_SRC" lld-icf-mingw-section-suffix <<'PATCH'
+[LLD][COFF] Let --icf=all merge identical functions on MinGW
+
+With -ffunction-sections, MinGW puts each function in a section named
+.text$<symbol>. ICF merges two sections only when their names are equal,
+so no two functions ever merged and --icf=all saved nothing on them. The
+same goes for read-only data in .rdata$<symbol>.
+
+This compares the names without the $<symbol> suffix, which the writer
+strips from the output anyway.
+
 diff --git a/lld/COFF/ICF.cpp b/lld/COFF/ICF.cpp
 --- a/lld/COFF/ICF.cpp
 +++ b/lld/COFF/ICF.cpp
@@ -3444,9 +3511,20 @@ diff --git a/lld/COFF/Writer.h b/lld/COFF/Writer.h
  public:
 PATCH
     fi
-    # A libcall such as memcpy is emitted without its IR declaration, so lld routes it through an import thunk.
-    # -mllvm -x86-dllimport-libcalls=memcpy,memset calls the listed functions through their __imp_ pointers.
     apply_patch "$LLVM_SRC" x86-dllimport-libcalls <<'PATCH'
+[X86] Add an option to call memcpy and the like through __imp_ pointers
+
+Clang turns calls to memcpy, memmove and memset into intrinsics. The
+backend emits what remains as a call to a bare name, so even a dllimport
+declaration of the function is lost. When the function lives in a DLL,
+as it does with UCRT, lld adds a thunk and every call takes an extra
+jmp through it.
+
+-x86-dllimport-libcalls=<name>[,<name>...] calls the listed functions
+through their __imp_ pointers on COFF. In an LTO link, pass
+-Wl,-mllvm,-x86-dllimport-libcalls=<name> once per function, because
+clang splits -Wl, at commas. Code compiled at -O0 keeps the thunks.
+
 diff --git a/llvm/lib/Target/X86/X86ISelLowering.cpp b/llvm/lib/Target/X86/X86ISelLowering.cpp
 --- a/llvm/lib/Target/X86/X86ISelLowering.cpp
 +++ b/llvm/lib/Target/X86/X86ISelLowering.cpp
